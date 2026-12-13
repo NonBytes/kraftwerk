@@ -18,5 +18,17 @@
 # RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"use_sha256","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=SHA
 # SHA: sha256_k[
 
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"use_sha512","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=SHA512
+# SHA512: sha512_k[
+
 # RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"use_crc32","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=CRC
 # CRC: crc32_table[
+
+# RUN: kraftwerk-server %t.so --tool=find_crypto --tool-args='{}' | FileCheck %s --check-prefix=FIND
+# FIND-DAG: aes_sbox
+# FIND-DAG: aes_te0
+# FIND-DAG: aes_te1
+# FIND-DAG: sha256_k
+# FIND-DAG: sha512_k
+# FIND-DAG: crc32_table
+# FIND: ; 6 crypto tables

@@ -9,6 +9,7 @@
 # TBL: aes_te0[(rdi >> 16) & 0xff]
 
 # RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"stack_bufs_and_strcpy","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=STRCPY
+# STRCPY-NOT: uint8_t stack[65536];
 # STRCPY: uint8_t buf_
 # STRCPY: strcpy(buf_{{[0-9a-f]+}}, "Elimination");
 # STRCPY: use_bufs(buf_{{[0-9a-f]+}}, buf_{{[0-9a-f]+}}
@@ -22,3 +23,6 @@
 # LOOP: for (i = 1; i < rdi; i += 2) {
 # LOOP-NOT: break;
 # LOOP: }
+
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"string_end_ptr","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=ENDPTR
+# ENDPTR: use_bufs("/native_data/User.cfg", "/native_data/User.cfg" + 21

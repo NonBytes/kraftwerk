@@ -109,7 +109,7 @@
 # Pseudo C (printer from remill-ir2c) of the C view.
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"spawn","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=PSEUDO
 # PSEUDO: BOOL spawn(LPWSTR rcx) {
-# PSEUDO: uint8_t stack[65536];
+# PSEUDO-NOT: uint8_t stack[65536];
 # PSEUDO: _STARTUPINFOW.cb = 0x68;
 # PSEUDO-NEXT: _STARTUPINFOW.dwFlags = STARTF_USESHOWWINDOW;
 # PSEUDO: _STARTUPINFOW.wShowWindow = 5;

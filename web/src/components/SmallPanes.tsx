@@ -44,6 +44,45 @@ export function StringsPane() {
   );
 }
 
+export function CryptoPane() {
+  const session = useStore((s) => s.session);
+  const [filter, setFilter] = useState('');
+  const [rows, setRows] = useState<[string, string][]>([]);
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (!session) { setRows([]); return; }
+    setLoading(true);
+    const t = setTimeout(() => {
+      api.crypto(filter).then(setRows).catch(() => setRows([])).finally(() => setLoading(false));
+    }, 150);
+    return () => clearTimeout(t);
+  }, [filter, session]);
+
+  return (
+    <div className="pane">
+      <div className="pane-header">
+        <input type="text" placeholder="Filter crypto tables…" value={filter} onChange={(e) => setFilter(e.target.value)} />
+        {loading && <div className="spinner" />}
+      </div>
+      <div className="pane-body mono">
+        <VirtualList count={rows.length} render={(i, style) => {
+          const [a, name] = rows[i];
+          return (
+            <div key={a} style={style} className="vrow frow" onClick={() => { const addr = big(a); navigate(addr); setState({ xrefsFor: addr }); showPane('xrefs'); }} title={`${name} (${a})`}>
+              <span className="faddr">{a.replace(/^0x/, '')}</span>
+              <span className="fname" style={{ color: 'var(--func)' }}>{name}</span>
+            </div>
+          );
+        }} />
+      </div>
+      <div className="pane-header" style={{ borderTop: '1px solid var(--border)', borderBottom: 'none', color: 'var(--fg-dim)', fontSize: 12 }}>
+        {rows.length} crypto tables
+      </div>
+    </div>
+  );
+}
+
 export function XrefsPane() {
   const target = useStore((s) => s.xrefsFor);
   const func = useStore((s) => s.func);

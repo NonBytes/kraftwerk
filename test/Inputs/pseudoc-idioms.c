@@ -44,3 +44,9 @@ void rotated_for(uint64_t n) {
   for (uint64_t i = 1; i < n; i += 2)
     g_acc ^= i;
 }
+
+// 6. String (begin, end) pair: second argument points to the NUL terminator.
+void string_end_ptr(void) {
+  static const char path[] = "/native_data/User.cfg";
+  use_bufs((void *)path, (void *)(path + 21));
+}

@@ -8,6 +8,7 @@
 
 #include "kraftwerk/Service/CryptoTables.h"
 #include "kraftwerk/Support/BinaryImage.h"
+#include "llvm/ADT/APInt.h"
 
 #include <array>
 #include <cmath>
@@ -42,6 +43,16 @@ static void pushU32BE(std::vector<uint8_t> &out, uint32_t v) {
   out.push_back(uint8_t((v >> 16) & 0xff));
   out.push_back(uint8_t((v >> 8) & 0xff));
   out.push_back(uint8_t(v & 0xff));
+}
+
+static void pushU64LE(std::vector<uint8_t> &out, uint64_t v) {
+  for (int b = 0; b < 8; ++b)
+    out.push_back(uint8_t((v >> (b * 8)) & 0xff));
+}
+
+static void pushU64BE(std::vector<uint8_t> &out, uint64_t v) {
+  for (int b = 7; b >= 0; --b)
+    out.push_back(uint8_t((v >> (b * 8)) & 0xff));
 }
 
 static uint8_t gfMul(uint8_t a, uint8_t b) {
@@ -99,6 +110,18 @@ struct TableDB {
     for (uint32_t w : words) {
       pushU32LE(le, w);
       pushU32BE(be, w);
+    }
+    add(name, std::move(le));
+    add(name, std::move(be));
+  }
+
+  void addU64Table(const std::string &name, const std::vector<uint64_t> &words) {
+    std::vector<uint8_t> le, be;
+    le.reserve(words.size() * 8);
+    be.reserve(words.size() * 8);
+    for (uint64_t w : words) {
+      pushU64LE(le, w);
+      pushU64BE(be, w);
     }
     add(name, std::move(le));
     add(name, std::move(be));
@@ -166,6 +189,37 @@ struct TableDB {
         k.push_back(uint32_t(std::floor(frac * 4294967296.0)));
       }
       addU32Table("sha256_k", k);
+    }
+
+    // 4b. SHA-512 round constants (first 80 primes' cube-root fractional 64 bits,
+    //     computed via exact 256-bit integer cube root of p << 192).
+    {
+      std::vector<uint64_t> k;
+      k.reserve(80);
+      for (unsigned n = 2; k.size() < 80; ++n) {
+        bool prime = true;
+        for (unsigned d = 2; d * d <= n; ++d)
+          if (n % d == 0) {
+            prime = false;
+            break;
+          }
+        if (!prime)
+          continue;
+        llvm::APInt target(256, n);
+        target <<= 192;
+        llvm::APInt lo(256, 0), hi(256, 1);
+        hi <<= 70;
+        while (lo + 1 != hi) {
+          llvm::APInt mid = (lo + hi).lshr(1);
+          llvm::APInt cube = mid * mid * mid;
+          if (cube.ule(target))
+            lo = mid;
+          else
+            hi = mid;
+        }
+        k.push_back(lo.trunc(64).getZExtValue());
+      }
+      addU64Table("sha512_k", k);
     }
 
     // 5. MD5 sine table (64 x uint32_t).

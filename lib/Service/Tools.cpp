@@ -9,6 +9,7 @@
 #include "kraftwerk/Service/SourceLayout.h"
 #include <set>
 #include "kraftwerk/Service/ArgNotes.h"
+#include "kraftwerk/Service/CryptoTables.h"
 #include "kraftwerk/Service/Prototypes.h"
 #include "kraftwerk/Service/TypeLibrary.h"
 
@@ -684,6 +685,27 @@ std::vector<Tool> makeTools() {
                    }
                  }
                  os << "; " << n << " imports\n";
+                 return out;
+               }});
+
+  t.push_back({"find_crypto",
+               "Scan the binary for standard cryptographic S-boxes and lookup "
+               "tables (AES S-box/T-tables/Rcon, SHA-256/SHA-512 K, MD5 K, "
+               "CRC32/CRC32C).",
+               schema({{"filter", prop("string", "substring of the table name")}}),
+               [](ToolContext &ctx, const json::Object &a) {
+                 std::string filter = llvm::StringRef(argStr(a, "filter")).lower();
+                 std::string out;
+                 llvm::raw_string_ostream os(out);
+                 unsigned n = 0;
+                 for (auto &[addr, name] : scanCryptoTables(*ctx.session.image())) {
+                   if (!filter.empty() &&
+                       llvm::StringRef(name).lower().find(filter) == std::string::npos)
+                     continue;
+                   os << hex(addr) << "  " << name << "\n";
+                   ++n;
+                 }
+                 os << "; " << n << " crypto tables\n";
                  return out;
                }});
 

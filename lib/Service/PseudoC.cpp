@@ -1225,7 +1225,8 @@ class Printer {
     if (auto *c = llvm::dyn_cast<llvm::IntToPtrInst>(x))
       x = c->getOperand(0);
     auto *add = llvm::dyn_cast<llvm::BinaryOperator>(x);
-    if (!add || add->getOpcode() != llvm::Instruction::Add)
+    if (!add || (add->getOpcode() != llvm::Instruction::Add &&
+                 add->getOpcode() != llvm::Instruction::Or))
       return std::nullopt;
     const llvm::Value *base = add->getOperand(1), *off = add->getOperand(0);
     if (!llvm::isa<llvm::ConstantInt>(base))
@@ -1560,6 +1561,25 @@ class Printer {
           first = 1;
       }
     }
+    // Pre-scan string arguments so a companion end-pointer (begin + len,
+    // e.g. std::string(begin, end)) prints as `"/path" + 21` instead of &g_...
+    struct StrArg {
+      uint64_t addr;
+      size_t byteLen;
+      size_t charLen;
+      std::string lit;
+    };
+    std::vector<StrArg> strArgs;
+    if (read_string) {
+      for (unsigned k = 0; k < c->arg_size(); ++k) {
+        if (auto a = ConstDataAddr(c->getArgOperand(k))) {
+          if (auto ws = read_string(*a, 4))
+            strArgs.push_back({*a, ws->size() * 2, ws->size(), "L" + CLiteral(*ws)});
+          else if (auto ns = read_string(*a, 3))
+            strArgs.push_back({*a, ns->size(), ns->size(), CLiteral(*ns)});
+        }
+      }
+    }
     std::string s = callee + "(";
     for (unsigned k = 0; k < c->arg_size(); ++k) {
       const llvm::Value *a = c->getArgOperand(k);
@@ -1592,6 +1612,13 @@ class Printer {
       if (text.empty())
         if (auto str = StringLiteral(a))
           text = str->s;
+      if (text.empty() && !strArgs.empty())
+        if (auto ea = ConstDataAddr(a))
+          for (const StrArg &sa : strArgs)
+            if (*ea == sa.addr + sa.byteLen) {
+              text = sa.lit + " + " + std::to_string(sa.charLen);
+              break;
+            }
       s += (k ? ", " : "") + (text.empty() ? Value(a).s : text);
     }
     return {s + ")", kPrimary};
@@ -1638,7 +1665,9 @@ class Printer {
       return Expr{CLiteral(*str), kPrimary};
     return std::nullopt;
   }
-  std::vector<std::string> alloca_decls; // uint8_t stack[N];
+  std::vector<std::string> alloca_decls; // other allocas
+  std::string stack_alloca_decl;         // uint8_t stack[N]; (emitted only if used)
+  bool uses_raw_stack = false;
   // Kraftwerk: slots of the own stack as locals. stack_base is the alloca,
   // entry_rsp the offset of the entry rsp in it; a local is a slot below
   // every escaping address, accessed with one type only; one never read is
@@ -3285,6 +3314,8 @@ Expr Printer::Value(const llvm::Value *v) {
     if (folded.count(i)) {
       return Compute(i);
     }
+    if (i == stack_base)
+      uses_raw_stack = true;
     auto it = names.find(i);
     return it != names.end() ? Expr{it->second, kPrimary} : Unsupported(v);
   }
@@ -4656,7 +4687,11 @@ std::string Printer::Print() {
       if (auto *al = llvm::dyn_cast<llvm::AllocaInst>(&i)) {  // Kraftwerk: the own stack
         names[&i] = NewName(&i);
         uint64_t size = DL.getTypeAllocSize(al->getAllocatedType()).getFixedValue();
-        alloca_decls.push_back("uint8_t " + names[&i] + "[" + std::to_string(size) + "];");
+        std::string decl = "uint8_t " + names[&i] + "[" + std::to_string(size) + "];";
+        if (al == stack_base)
+          stack_alloca_decl = std::move(decl);
+        else
+          alloca_decls.push_back(std::move(decl));
         continue;
       }
       if (StructName(&i))
@@ -5672,7 +5707,9 @@ std::string Printer::Print() {
       out << (k ? ", ..." : "...");
     out << ") {\n";
   }
-  for (const std::string &d : alloca_decls)  // Kraftwerk: the own stack
+  if (uses_raw_stack && !stack_alloca_decl.empty())
+    out << "    " << stack_alloca_decl << "\n";
+  for (const std::string &d : alloca_decls)  // Kraftwerk: other allocas
     out << "    " << d << "\n";
   for (auto &[off, sb] : stack_bufs)
     if (used_stack_bufs.count(off))

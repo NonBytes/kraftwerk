@@ -42,11 +42,24 @@ te1 = [rotr32(w, 8) for w in te0]
 
 primes = []
 n = 2
-while len(primes) < 64:
+while len(primes) < 80:
     if all(n % d != 0 for d in range(2, int(n ** 0.5) + 1)):
         primes.append(n)
     n += 1
-sha256_k = [int(math.floor((p ** (1.0 / 3.0) - math.floor(p ** (1.0 / 3.0))) * 4294967296.0)) for p in primes]
+sha256_k = [int(math.floor((p ** (1.0 / 3.0) - math.floor(p ** (1.0 / 3.0))) * 4294967296.0)) for p in primes[:64]]
+
+def cbrt_frac64(p):
+    target = p << 192
+    lo, hi = 0, 1 << 70
+    while lo + 1 != hi:
+        mid = (lo + hi) >> 1
+        if mid * mid * mid <= target:
+            lo = mid
+        else:
+            hi = mid
+    return lo & ((1 << 64) - 1)
+
+sha512_k = [cbrt_frac64(p) for p in primes[:80]]
 
 crc32 = []
 for i in range(256):
@@ -61,12 +74,16 @@ def fmt_u8(name, arr):
 def fmt_u32(name, arr):
     return f"static const uint32_t {name}[{len(arr)}] = {{\n  " + ", ".join(f"0x{x:08x}u" for x in arr) + "\n};\n"
 
+def fmt_u64(name, arr):
+    return f"static const uint64_t {name}[{len(arr)}] = {{\n  " + ", ".join(f"0x{x:016x}ull" for x in arr) + "\n};\n"
+
 out = """#include <stdint.h>
-""" + fmt_u8("t_sbox", sbox) + fmt_u32("t_te0", te0) + fmt_u32("t_te1", te1) + fmt_u32("t_sha", sha256_k) + fmt_u32("t_crc", crc32) + """
+""" + fmt_u8("t_sbox", sbox) + fmt_u32("t_te0", te0) + fmt_u32("t_te1", te1) + fmt_u32("t_sha", sha256_k) + fmt_u64("t_sha512", sha512_k) + fmt_u32("t_crc", crc32) + """
 uint8_t use_sbox(uint32_t x) { return t_sbox[x & 0xff]; }
 uint32_t use_aes_round(uint32_t w0, uint32_t w1) { return t_te0[w0 & 0xff] ^ t_te1[(w1 >> 8) & 0xff]; }
 uint8_t use_aes_last(uint32_t w0) { return ((const uint8_t *)t_te0)[((w0 << 2) & 0x3fc) + 1]; }
 uint32_t use_sha256(uint32_t i) { return t_sha[i & 0x3f]; }
+uint64_t use_sha512(uint32_t i) { return t_sha512[i & 0x3f]; }
 uint32_t use_crc32(uint32_t i) { return t_crc[i & 0xff]; }
 """
 

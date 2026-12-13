@@ -4331,6 +4331,19 @@ void addRoutes(httplib::Server &svr) {
     sendJson(res, std::move(arr));
   });
 
+  svr.Get("/api/crypto", [](const httplib::Request &req, httplib::Response &res) {
+    NEED_SESSION(s);
+    std::string filter = llvm::StringRef(req.get_param_value("filter")).lower();
+    json::Array arr;
+    for (auto &[addr, name] : service::scanCryptoTables(*s->image())) {
+      if (!filter.empty() &&
+          llvm::StringRef(name).lower().find(filter) == std::string::npos)
+        continue;
+      arr.push_back(json::Array{hex(addr), name});
+    }
+    sendJson(res, std::move(arr));
+  });
+
   svr.Get("/api/annotations", [](const httplib::Request &, httplib::Response &res) {
     NEED_SESSION(s);
     json::Object names, comments;
@@ -4865,7 +4878,8 @@ void addRoutes(httplib::Server &svr) {
               // Crypto tables referenced in the pseudo C: clickable data links.
               llvm::StringRef tCheck = *text;
               if (tCheck.contains("aes_") || tCheck.contains("sha256_") ||
-                  tCheck.contains("md5_") || tCheck.contains("crc32")) {
+                  tCheck.contains("sha512_") || tCheck.contains("md5_") ||
+                  tCheck.contains("crc32")) {
                 for (auto &[a, cn] : service::scanCryptoTables(*img))
                   byIdent.emplace(cn, a);
               }
