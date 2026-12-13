@@ -1131,18 +1131,30 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
   for (const auto &[a, n] : publics)
     if (!named.count(a))
       r.add(a, 0, n, publicIsCode[a]);
+  // Symbol-stream maps are done; release them before walking the TPI stream.
+  publics.clear();
+  publicIsCode.clear();
+  named.clear();
+  globalData.clear();
+  globalData.shrink_to_fit();
   if (types) {
     for (const auto &[n, ti] : udts)
       types->udt(n, ti);
+    udts.clear();
+    udts.shrink_to_fit();
     // Every named record and enum (the Types pane shows them all).
     if (progress)
       progress->setPhase("types", types->types.size());
     unsigned n = 0;
     for (std::optional<TypeIndex> ti = types->types.getFirst(); ti; ti = types->types.getNext(*ti)) {
-      if (progress && (++n & 1023) == 0) {
-        progress->done = n;
-        if (cancelled())
-          return std::nullopt;
+      if ((++n & 1023) == 0) {
+        if (progress) {
+          progress->done = n;
+          if (cancelled())
+            return std::nullopt;
+        }
+        if (types->cache.size() > 32768)
+          types->cache.clear();
       }
       CVType t = types->types.getType(*ti);
       if (t.kind() == LF_STRUCTURE || t.kind() == LF_CLASS || t.kind() == LF_UNION ||
@@ -1153,6 +1165,10 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
   if (unplaced)
     imp.warnings.push_back(std::to_string(unplaced) +
                            " stack variables skipped (frame register not followed)");
+  // Release the PDB session and type caches before sink.finish() allocates
+  // the flat entries string.
+  types.reset();
+  session.reset();
   imp.entries = sink.finish();
   return imp;
 }

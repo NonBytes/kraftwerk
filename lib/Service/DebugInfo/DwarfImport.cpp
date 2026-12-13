@@ -902,7 +902,14 @@ std::optional<DebugImport> dbg::importDwarf(StringRef path, const BinaryImage &i
         }
       }
     }
+    if (types.cache.size() > 32768)
+      types.cache.clear();
   }
+  // Frame tables and separate binary context are no longer needed.
+  frames = Frames{};
+  binCtx.reset();
+  binObj.reset();
+  binBuf.reset();
   // Source lines from each unit's line table.
   {
     dbg::FileTable fileIndex{imp, {}};
@@ -955,7 +962,18 @@ std::optional<DebugImport> dbg::importDwarf(StringRef path, const BinaryImage &i
           d.getShortName() && !d.find(dwarf::DW_AT_declaration))
         types.type(d);
     }
+    if (types.cache.size() > 32768)
+      types.cache.clear();
   }
+  // Release DWARFContext, type caches, and object buffer before building the
+  // flat type-library string so they don't overlap in peak memory.
+  types.cache.clear();
+  types.aligns.clear();
+  types.defs.clear();
+  types.units.clear();
+  ctx.reset();
+  (*obj).reset();
+  (*buf).reset();
   imp.entries = sink.finish();
   return imp;
 }

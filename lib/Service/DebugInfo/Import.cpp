@@ -148,64 +148,77 @@ std::optional<DebugImport::Line> DebugImport::lineAt(uint64_t addr) const {
 
 void dbg::finishVarLocs(DebugImport &imp) {
   using V = DebugImport::VarLoc;
-  std::stable_sort(imp.varLocs.begin(), imp.varLocs.end(), [](const V &a, const V &b) {
+  auto &vs = imp.varLocs;
+  std::stable_sort(vs.begin(), vs.end(), [](const V &a, const V &b) {
     return std::tie(a.name, a.where, a.lo) < std::tie(b.name, b.where, b.lo);
   });
-  std::vector<V> out;
-  for (V &v : imp.varLocs) {
+  size_t w = 0;
+  for (size_t i = 0; i < vs.size(); ++i) {
+    V &v = vs[i];
     if (v.hi <= v.lo || v.name.empty())
       continue;
-    if (!out.empty() && out.back().name == v.name && out.back().where == v.where &&
-        v.lo <= out.back().hi) {
-      out.back().hi = std::max(out.back().hi, v.hi);
+    if (w > 0 && vs[w - 1].name == v.name && vs[w - 1].where == v.where &&
+        v.lo <= vs[w - 1].hi) {
+      vs[w - 1].hi = std::max(vs[w - 1].hi, v.hi);
       continue;
     }
-    out.push_back(std::move(v));
+    if (w != i)
+      vs[w] = std::move(v);
+    ++w;
   }
-  std::stable_sort(out.begin(), out.end(), [](const V &a, const V &b) {
+  vs.resize(w);
+  vs.shrink_to_fit();
+  std::stable_sort(vs.begin(), vs.end(), [](const V &a, const V &b) {
     return std::tie(a.lo, a.name) < std::tie(b.lo, b.name);
   });
-  imp.varLocs = std::move(out);
 }
 
 using Line = DebugImport::Line;
 void dbg::finishLines(DebugImport &imp) {
-  std::stable_sort(imp.lines.begin(), imp.lines.end(),
+  auto &ls = imp.lines;
+  std::stable_sort(ls.begin(), ls.end(),
                    [](const Line &a, const Line &b) { return a.addr < b.addr; });
-  std::vector<DebugImport::Line> out;
-  for (const DebugImport::Line &l : imp.lines) {
-    if (!out.empty() && out.back().addr == l.addr) {
+  size_t w = 0;
+  for (size_t i = 0; i < ls.size(); ++i) {
+    const Line &l = ls[i];
+    if (w > 0 && ls[w - 1].addr == l.addr) {
       // A sequence's end marker yields to code starting at that address.
-      if (l.line || !out.back().line)
-        out.back() = l;
+      if (l.line || !ls[w - 1].line)
+        ls[w - 1] = l;
       continue;
     }
-    if (!out.empty() && out.back().file == l.file && out.back().line == l.line)
+    if (w > 0 && ls[w - 1].file == l.file && ls[w - 1].line == l.line)
       continue;
-    out.push_back(l);
+    ls[w++] = l;
   }
-  imp.lines = std::move(out);
+  ls.resize(w);
+  ls.shrink_to_fit();
 }
 
 void dbg::finishSymbols(DebugImport &imp) {
-  std::stable_sort(imp.symbols.begin(), imp.symbols.end(),
+  auto &ss = imp.symbols;
+  std::stable_sort(ss.begin(), ss.end(),
                    [](const DebugImport::Symbol &a, const DebugImport::Symbol &b) {
                      if (a.addr != b.addr)
                        return a.addr < b.addr;
                      return a.isFunction && !b.isFunction;
                    });
-  std::vector<DebugImport::Symbol> out;
-  for (DebugImport::Symbol &s : imp.symbols) {
+  size_t w = 0;
+  for (size_t i = 0; i < ss.size(); ++i) {
+    auto &s = ss[i];
     if (s.name.empty())
       continue;
-    if (!out.empty() && out.back().addr == s.addr) {
-      if (!out.back().size)
-        out.back().size = s.size;
+    if (w > 0 && ss[w - 1].addr == s.addr) {
+      if (!ss[w - 1].size)
+        ss[w - 1].size = s.size;
       continue;
     }
-    out.push_back(std::move(s));
+    if (w != i)
+      ss[w] = std::move(s);
+    ++w;
   }
-  imp.symbols = std::move(out);
+  ss.resize(w);
+  ss.shrink_to_fit();
 }
 
 std::optional<DebugImport> service::importDebugInfo(const DebugLocation &loc, StringRef path,
@@ -329,8 +342,17 @@ std::string dbg::TypeSink::builtin(Class cls, bool isSigned, uint64_t size, Stri
 std::string dbg::TypeSink::finish() {
   if (badNames)
     warn(std::to_string(badNames) + " type names the type library cannot hold skipped");
-  std::string out;
+  claimed.clear();
+  size_t total = 0;
   for (const auto &[k, line] : lines)
-    out += line + "\n";
+    total += line.size() + 1;
+  std::string out;
+  out.reserve(total);
+  for (auto &[k, line] : lines) {
+    out += line;
+    out += '\n';
+    std::string().swap(line);
+  }
+  lines.clear();
   return out;
 }
