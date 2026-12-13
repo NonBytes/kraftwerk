@@ -40,6 +40,8 @@
 #include "llvm/Object/COFF.h"
 #include "llvm/Support/Endian.h"
 
+#include <Zydis/Zydis.h>
+
 #include <map>
 #include <set>
 
@@ -522,6 +524,10 @@ struct PdbTypes {
 struct FrameRegs {
   std::optional<int64_t> sp, fp;
   uint16_t fpReg = 0; // CodeView RegisterId for fp (e.g. RBP, R13, ...)
+  unsigned prologSize = 0;
+  int64_t parentDepth = 0;
+  std::vector<std::pair<unsigned, int64_t>> stackOps; // (codeOffset, delta)
+  bool isFunclet = false; // EH funclet: RBP holds parent's EstablisherFrame (rdx)
 };
 
 static uint16_t x64UnwindRegToCV(unsigned reg) {
@@ -548,6 +554,7 @@ FrameRegs x64FrameFromUnwind(const BinaryImage &image, uint64_t uiAddr,
     return f;
   unsigned version = b[0] & 0x7;
   unsigned flags = b[0] >> 3;
+  unsigned prologSize = b[1];
   unsigned count = b[2], frameReg = b[3] & 0xf, frameOff = b[3] >> 4;
   if (b.size() < 4 + 2 * size_t(count))
     return f;
@@ -566,21 +573,39 @@ FrameRegs x64FrameFromUnwind(const BinaryImage &image, uint64_t uiAddr,
       }
     }
   }
+  f.parentDepth = depth;
+  f.prologSize = prologSize;
+  f.stackOps.clear();
 
   // The codes, latest first: (stack growth, sets the frame register).
   std::vector<std::pair<int64_t, bool>> ops;
   for (unsigned i = 0; i < count;) {
+    uint8_t codeOff = b[4 + 2 * i];
     uint8_t op = b[5 + 2 * i] & 0xf, info = b[5 + 2 * i] >> 4;
     auto slot = [&](unsigned k) -> uint32_t {
       return i + k < count ? support::endian::read16le(b.data() + 4 + 2 * (i + k)) : 0;
     };
     switch (op) {
-    case 0: ops.push_back({8, false}); i += 1; break;                   // PUSH_NONVOL
-    case 1:                                                              // ALLOC_LARGE
-      if (info == 0) { ops.push_back({int64_t(slot(1)) * 8, false}); i += 2; }
-      else { ops.push_back({int64_t(slot(1) | (slot(2) << 16)), false}); i += 3; }
+    case 0:
+      ops.push_back({8, false});
+      f.stackOps.push_back({codeOff, 8});
+      i += 1;
+      break;                                                             // PUSH_NONVOL
+    case 1: {                                                            // ALLOC_LARGE
+      int64_t sz = info == 0 ? int64_t(slot(1)) * 8
+                             : int64_t(slot(1) | (slot(2) << 16));
+      ops.push_back({sz, false});
+      f.stackOps.push_back({codeOff, sz});
+      i += (info == 0 ? 2 : 3);
       break;
-    case 2: ops.push_back({int64_t(info) * 8 + 8, false}); i += 1; break; // ALLOC_SMALL
+    }
+    case 2: {                                                            // ALLOC_SMALL
+      int64_t sz = int64_t(info) * 8 + 8;
+      ops.push_back({sz, false});
+      f.stackOps.push_back({codeOff, sz});
+      i += 1;
+      break;
+    }
     case 3: ops.push_back({0, true}); i += 1; break;                     // SET_FPREG
     case 4: case 8: i += 2; break;                                       // SAVE_NONVOL, SAVE_XMM128
     case 5: case 9: i += 3; break;                                       // SAVE_NONVOL_FAR, SAVE_XMM128_FAR
@@ -598,6 +623,106 @@ FrameRegs x64FrameFromUnwind(const BinaryImage &image, uint64_t uiAddr,
   }
   f.sp = -depth;
   return f;
+}
+
+/// Fallback for MSVC x64 functions that set up RBP (or R13) as a frame pointer
+/// (`mov rbp, rsp` / `lea rbp, [rsp + disp]`) without emitting UWOP_SET_FPREG
+/// in UNWIND_INFO (fixed-size frames don't need UWOP_SET_FPREG for unwinding).
+void x64ScanPrologFp(const BinaryImage &image, uint64_t func, FrameRegs &f,
+                     const ZydisDecoder &dec, ZydisRegister targetReg) {
+  if (f.fp || !f.sp)
+    return;
+  ArrayRef<uint8_t> bytes = image.bytesAt(func);
+  if (bytes.empty())
+    return;
+  ZydisRegister targetReg32 = targetReg == ZYDIS_REGISTER_R13
+                                  ? ZYDIS_REGISTER_R13D
+                                  : ZYDIS_REGISTER_EBP;
+  uint16_t targetCV = targetReg == ZYDIS_REGISTER_R13
+                          ? static_cast<uint16_t>(RegisterId::R13)
+                          : static_cast<uint16_t>(RegisterId::RBP);
+  size_t limit = std::min<size_t>(bytes.size(),
+                                  std::max<size_t>(size_t(f.prologSize) + 48, 96));
+  size_t off = 0;
+  bool justSet = false;
+  for (unsigned n = 0; n < 32 && off < limit; ++n) {
+    ZydisDecodedInstruction insn;
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+    if (ZYAN_FAILED(ZydisDecoderDecodeFull(&dec, bytes.data() + off,
+                                           bytes.size() - off, &insn, ops)))
+      break;
+    auto cat = insn.meta.category;
+    if (cat == ZYDIS_CATEGORY_RET || cat == ZYDIS_CATEGORY_COND_BR ||
+        cat == ZYDIS_CATEGORY_UNCOND_BR || cat == ZYDIS_CATEGORY_INTERRUPT)
+      break;
+    if (cat == ZYDIS_CATEGORY_CALL && off >= f.prologSize)
+      break;
+
+    int64_t curRsp = -f.parentDepth;
+    for (const auto &[codeOff, delta] : f.stackOps)
+      if (codeOff <= off)
+        curRsp -= delta;
+
+    bool writesTarget =
+        insn.operand_count_visible >= 1 &&
+        ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+        (ops[0].reg.value == targetReg || ops[0].reg.value == targetReg32) &&
+        (ops[0].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE);
+
+    if (justSet) {
+      if (writesTarget && ops[0].reg.value == targetReg &&
+          insn.operand_count_visible >= 2 &&
+          ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+        if (insn.mnemonic == ZYDIS_MNEMONIC_ADD)
+          *f.fp += ops[1].imm.value.s;
+        else if (insn.mnemonic == ZYDIS_MNEMONIC_SUB)
+          *f.fp -= ops[1].imm.value.s;
+      }
+      break;
+    }
+
+    if (writesTarget && ops[0].reg.value == targetReg &&
+        insn.operand_count_visible >= 2) {
+      if (insn.mnemonic == ZYDIS_MNEMONIC_MOV &&
+          ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+          ops[1].reg.value == ZYDIS_REGISTER_RSP) {
+        f.fp = curRsp;
+        f.fpReg = targetCV;
+        justSet = true;
+      } else if (insn.mnemonic == ZYDIS_MNEMONIC_LEA &&
+                 ops[1].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                 ops[1].mem.base == ZYDIS_REGISTER_RSP &&
+                 ops[1].mem.index == ZYDIS_REGISTER_NONE) {
+        int64_t disp =
+            ops[1].mem.disp.has_displacement ? ops[1].mem.disp.value : 0;
+        f.fp = curRsp + disp;
+        f.fpReg = targetCV;
+        justSet = true;
+      } else if (insn.mnemonic == ZYDIS_MNEMONIC_MOV &&
+                 ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                 ops[1].reg.value == ZYDIS_REGISTER_RDX &&
+                 targetReg == ZYDIS_REGISTER_RBP) {
+        // Windows x64 EH funclet: `mov rbp, rdx` loads the parent's
+        // EstablisherFrame, not a frame pointer into this function's stack.
+        f.isFunclet = true;
+        break;
+      } else {
+        break; // targetReg written from something else -> not a frame pointer
+      }
+    } else if (writesTarget) {
+      break;
+    }
+
+    off += insn.length;
+  }
+}
+
+static bool isEhFuncletName(StringRef name) {
+  return name.contains("::`1'::") ||
+         name.starts_with("?dtor$") || name.starts_with("?catch$") ||
+         name.starts_with("?fin$") || name.starts_with("?filt$") ||
+         name.contains("$dtor$") || name.contains("$catch$") ||
+         name.contains("$fin$") || name.contains("$filt$");
 }
 
 FrameRegs x64Frame(const BinaryImage &image, uint64_t func, const FrameProcSym *fp) {
@@ -870,6 +995,8 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
       n = n.substr(u + 1); // "AMD64_R8D" -> "R8D"; "ARM64_X0" -> "X0"
     return StringRef(n).lower();
   };
+  ZydisDecoder zydis64;
+  ZydisDecoderInit(&zydis64, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
   const pdb::DbiModuleList &mods = dbi->modules();
   if (progress)
     progress->setPhase("modules", mods.getModuleCount());
@@ -944,6 +1071,7 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
       } else {
         return;
       }
+      bool scannedRbp = false, scannedR13 = false;
       std::set<int64_t> seen;
       for (const StackVar &v : p.vars) {
         if (v.conflict || !v.reg || v.name.empty())
@@ -953,6 +1081,15 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
           if (!p.frame)
             continue;
           reg = p.frame->getLocalFramePtrReg(cpu);
+        }
+        if (cpu == CPUType::X64 && !fr.fp && fr.sp) {
+          if (reg == RegisterId::RBP && !scannedRbp) {
+            scannedRbp = true;
+            x64ScanPrologFp(image, p.addr, fr, zydis64, ZYDIS_REGISTER_RBP);
+          } else if (reg == RegisterId::R13 && !scannedR13) {
+            scannedR13 = true;
+            x64ScanPrologFp(image, p.addr, fr, zydis64, ZYDIS_REGISTER_R13);
+          }
         }
         std::optional<int64_t> base;
         bool isStackReg = false;
@@ -981,6 +1118,11 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
         if (!isStackReg)
           continue; // pointer-relative in a general register (e.g. [rcx+off]), not a stack var
         if (!base) {
+          // Windows x64 EH funclets (dtor$N / catch$N / fin$N / filt$N) receive
+          // the parent function's EstablisherFrame in rdx/rbp; those variables
+          // belong to the parent's stack frame, not the funclet's own stack.
+          if (fr.isFunclet || isEhFuncletName(p.name))
+            continue;
           ++unplaced;
           if (!fr.sp && !fr.fp) ++unplacedNoUnwind;
           else if (reg == RegisterId::RBP || reg == RegisterId::EBP) ++unplacedNoFp;

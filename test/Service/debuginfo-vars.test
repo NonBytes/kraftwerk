@@ -7,6 +7,8 @@
 # RUN: rm -rf %t && mkdir -p %t
 # RUN: clang --target=x86_64-pc-windows-msvc -O1 -g -gcodeview -c %S/../Inputs/debuginfo.c -o %t/x64.obj
 # RUN: lld-link /nologo /debug /entry:mainCRTStartup /subsystem:console /nodefaultlib %t/x64.obj /out:%t/x64.exe /pdb:%t/x64.pdb
+# RUN: clang --target=x86_64-pc-windows-msvc -O1 -fno-omit-frame-pointer -g -gcodeview -c %S/../Inputs/debuginfo.c -o %t/x64fp.obj
+# RUN: lld-link /nologo /debug /entry:mainCRTStartup /subsystem:console /nodefaultlib %t/x64fp.obj /out:%t/x64fp.exe /pdb:%t/x64fp.pdb
 # RUN: clang --target=i686-pc-windows-msvc -O1 -g -gcodeview -c %S/../Inputs/debuginfo.c -o %t/x86.obj
 # RUN: lld-link /nologo /debug /entry:mainCRTStartup /subsystem:console /nodefaultlib %t/x86.obj /out:%t/x86.exe /pdb:%t/x86.pdb
 # RUN: clang --target=i686-pc-windows-msvc -O1 -fno-omit-frame-pointer -g -gcodeview -c %S/../Inputs/debuginfo.c -o %t/x86fp.obj
@@ -26,6 +28,10 @@
 # A record on the stack, and an int and a pointer whose addresses are
 # passed on (x64 PE, x86-64 ELF, AArch64 ELF).
 # RUN: kraftwerk-server %t/x64.exe --debug-info=auto --tool=lift --tool-args='{"addr":"use_local","view":"c"}' | FileCheck %s --check-prefix=LOCAL
+# RUN: kraftwerk-server %t/x64fp.exe --debug-info=auto --tool=lift --tool-args='{"addr":"use_local","view":"c"}' | FileCheck %s --check-prefix=X64FP
+# X64FP: struct config local; // at stack + 0x{{[0-9a-f]+}} (local_{{[0-9a-fA-F]+}})
+# X64FP: init(&local);
+# X64FP: return local.flags +
 # RUN: kraftwerk-server %t/x64.so --tool=lift --tool-args='{"addr":"use_local","view":"c"}' | FileCheck %s --check-prefix=LOCAL
 # RUN: kraftwerk-server %t/arm64.so --tool=lift --tool-args='{"addr":"use_local","view":"c"}' | FileCheck %s --check-prefix=LOCAL
 # LOCAL: struct config local; // at stack + 0x{{[0-9a-f]+}} (local_{{[0-9a-fA-F]+}})
