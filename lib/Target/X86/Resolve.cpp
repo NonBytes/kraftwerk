@@ -1998,7 +1998,9 @@ struct FoldCancellingSum : OpRewritePattern<OpTy> {
       return failure();
     // Merge equal terms.
     SmallVector<std::pair<Value, int64_t>> merged;
-    for (auto &[v, k] : a.terms) {
+    for (const auto &term : a.terms) {
+      Value v = term.first;
+      int64_t k = term.second;
       auto it = llvm::find_if(merged, [&](auto &m) { return m.first == v; });
       if (it != merged.end())
         it->second += k;
