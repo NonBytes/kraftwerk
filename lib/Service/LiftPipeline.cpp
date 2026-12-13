@@ -1128,17 +1128,44 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       if (ret.getNumOperands() != kNumStateValues)
         return;
       Value rax = ret.getOperand(kRet);
-      if (rax == entry.getArgument(kRet) ||
-          rax.getDefiningOp<mach::UndefOp>())
+      // rax untouched from entry, undef, or leftover after a call known to
+      // return nothing in rax (void, or float/double in xmm0) — including
+      // through block-argument merges across if/else diamonds — is not a result.
+      llvm::SmallPtrSet<Value, 16> seenRax;
+      std::function<bool(Value)> isNonReturnRax = [&](Value v) -> bool {
+        if (!v)
+          return true;
+        if (!seenRax.insert(v).second)
+          return true; // cycle (loop): no new definition of rax
+        if (v == entry.getArgument(kRet) || v.getDefiningOp<mach::UndefOp>())
+          return true;
+        if (auto call = v.getDefiningOp<mach::CallOp>();
+            call && cast<OpResult>(v).getResultNumber() == kRet &&
+            call.getArgs().size() == kNumStateValues) {
+          if (auto cs = calleeSummary(call.getTarget(), nullptr);
+              cs && !cs->returnsRax)
+            return true;
+        }
+        if (auto arg = dyn_cast<BlockArgument>(v)) {
+          Block *blk = arg.getOwner();
+          if (blk == &entry)
+            return arg.getArgNumber() == kRet;
+          if (blk->hasNoPredecessors())
+            return true;
+          for (auto it = blk->pred_begin(), e = blk->pred_end(); it != e; ++it) {
+            auto br = dyn_cast<BranchOpInterface>((*it)->getTerminator());
+            if (!br)
+              return false;
+            Value in = br.getSuccessorOperands(it.getSuccessorIndex())[arg.getArgNumber()];
+            if (!in || !isNonReturnRax(in))
+              return false;
+          }
+          return true;
+        }
+        return false;
+      };
+      if (isNonReturnRax(rax))
         return;
-      // rax after a call to a function known to return nothing in rax
-      // (void, or float/double in xmm0) is leftover, not a result.
-      if (auto call = rax.getDefiningOp<mach::CallOp>();
-          call && cast<OpResult>(rax).getResultNumber() == kRet &&
-          call.getArgs().size() == kNumStateValues)
-        if (auto cs = calleeSummary(call.getTarget(), nullptr);
-            cs && !cs->returnsRax)
-          return;
       sig.returnsRax = true;
     } else if (auto j = dyn_cast<mach::JumpIndirectOp>(op)) {
       std::optional<CallSummary> s;
@@ -4847,8 +4874,13 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
       // A function with a prototype of its own (C++ mangling, or a C name
       // the headers declare): a typed call under its symbol (or the user's
       // name for it).
-      if (conv != Convention::None)
-        if (auto own = ownPrototype(image, a, conv)) {
+      bool userIsMangled = llvm::StringRef(user).starts_with("?") ||
+                           llvm::StringRef(user).starts_with("_Z");
+      if (conv != Convention::None) {
+        auto own = ownPrototype(image, a, conv);
+        if (!own && userIsMangled)
+          own = prototypeFromMangledName(user);
+        if (own) {
           // A prototype applied to (or from debug info for) a function
           // without a symbol: the user's or the prototype's name.
           std::string sym = image.symbolAt(a).value_or("");
@@ -4856,22 +4888,36 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
             sym = !user.empty() ? sanitize(user)
                   : !own->name.empty() ? own->name
                                        : "sub_" + llvm::utohexstr(a, true);
-          // The user's name if they gave one, else the readable qualified
-          // name ("QMutex::lock").
-          std::string callName = !user.empty() && user != sym ? sanitize(user)
-                                 : !own->name.empty()          ? own->name
-                                                               : sym;
+          // The user's name if they explicitly renamed it (not a mangled
+          // symbol from PDB/symtab), else the readable qualified name
+          // ("QMutex::lock", "operator delete[]").
+          std::string callName = (!user.empty() && !userIsMangled && user != sym)
+                                     ? sanitize(user)
+                                 : !own->name.empty() ? own->name
+                                                      : sym;
           if (typedImportCall(c, *own, conv, callName, nullptr, sym)) {
             ++rewritten;
             continue;
           }
         }
-      if (!user.empty())
-        name = sanitize(user);
-      else if (auto sym = image.symbolAt(a))
-        name = sanitize(*sym);
-      else
+      }
+      if (!user.empty()) {
+        if (userIsMangled) {
+          if (auto p = prototypeFromMangledName(user); p && !p->name.empty())
+            name = p->name;
+          else
+            name = sanitize(user);
+        } else {
+          name = sanitize(user);
+        }
+      } else if (auto sym = image.symbolAt(a)) {
+        if (auto p = prototypeFromMangledName(*sym); p && !p->name.empty())
+          name = p->name;
+        else
+          name = sanitize(*sym);
+      } else {
         name = "sub_" + llvm::utohexstr(a, true);
+      }
       if (callees)
         s = callees(a);
       }
