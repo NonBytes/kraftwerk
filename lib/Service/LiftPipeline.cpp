@@ -6,6 +6,7 @@
 #include "kraftwerk/VM/Devirtualize.h"
 #include "kraftwerk/Support/Copyright.h"
 #include "kraftwerk/Service/ArgNotes.h"
+#include "kraftwerk/Service/CryptoTables.h"
 #include "kraftwerk/Service/Prototypes.h"
 #include "kraftwerk/Service/JNI.h"
 #include "kraftwerk/Service/PseudoC.h"
@@ -3312,6 +3313,8 @@ unsigned nameCodeTargets(llvm::Function &f, const BinaryImage &image,
     std::string n = nameOf ? nameOf(a) : std::string();
     if (n.empty())
       n = image.symbolAt(a).value_or("");
+    if (n.empty())
+      n = detectCryptoTableAt(image, a);
     for (char &c : n)
       if (!(std::isalnum((unsigned char)c) || c == '_'))
         c = '_';
@@ -3676,6 +3679,8 @@ unsigned nameDataGlobals(llvm::Function &f, const BinaryImage &image, const Prot
     std::string n = nameOf ? nameOf(a) : std::string();
     if (n.empty())
       n = image.symbolAt(a).value_or("");
+    if (n.empty())
+      n = detectCryptoTableAt(image, a);
     // C++ names ("ns::Foo<int>::vftable"): one '_' per run of other
     // characters, as the class types print (rttiIdentifier).
     if (n.find("::") != std::string::npos)
@@ -6117,7 +6122,22 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
                                   return argnotes::autoString(image, addr, 2);
                                 return argnotes::cString(image, addr, unit);
                               },
-                              req.addr);
+                              req.addr,
+                              [&image, &req](uint64_t addr) -> std::string {
+                                std::string n = req.nameOf ? req.nameOf(addr) : std::string();
+                                if (n.empty())
+                                  n = image.symbolAt(addr).value_or("");
+                                if (n.empty())
+                                  n = detectCryptoTableAt(image, addr);
+                                if (n.find("::") != std::string::npos)
+                                  n = rttiIdentifier(n);
+                                for (char &c : n)
+                                  if (!(std::isalnum((unsigned char)c) || c == '_'))
+                                    c = '_';
+                                if (n.empty() || std::isdigit((unsigned char)n[0]))
+                                  return "";
+                                return n;
+                              });
         };
         PseudoC pc = printC();
         // Types the user applied to temporaries (var:FUNC:KEY): found by

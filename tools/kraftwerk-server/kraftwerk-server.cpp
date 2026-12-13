@@ -54,6 +54,7 @@
 #endif
 #include "llvm/Demangle/Demangle.h"
 #include "kraftwerk/Service/ArgNotes.h"
+#include "kraftwerk/Service/CryptoTables.h"
 #include "kraftwerk/Service/Prototypes.h"
 #include "kraftwerk/Service/TypeLibrary.h"
 #include "kraftwerk/Service/PseudoC.h"
@@ -358,6 +359,8 @@ json::Value insnJson(Session &s, const Insn &in,
   if (in.memRef) {
     o["ref"] = hex(*in.memRef);
     std::string n = s.nameAt(*in.memRef);
+    if (n.empty())
+      n = detectCryptoTableAt(*s.image(), *in.memRef);
     if (!n.empty()) {
       putDemangled(o, "refDemangled", n);
       o["refName"] = std::move(n);
@@ -366,9 +369,12 @@ json::Value insnJson(Session &s, const Insn &in,
     }
   }
   std::string label = s.shownNameAt(in.addr);
-  if (label.empty() && in.kind == Insn::Kind::Data && (in.mnemonic == "db" || in.mnemonic == "du"))
-    if (auto ds = stringAtForDisasm(s, in.addr))
-      label = idaStringLabel(ds->first, in.addr);
+  if (label.empty() && in.kind == Insn::Kind::Data) {
+    label = detectCryptoTableAt(*s.image(), in.addr);
+    if (label.empty() && (in.mnemonic == "db" || in.mnemonic == "du"))
+      if (auto ds = stringAtForDisasm(s, in.addr))
+        label = idaStringLabel(ds->first, in.addr);
+  }
   if (!label.empty()) {
     putDemangled(o, "labelDemangled", label);
     o["label"] = std::move(label);
@@ -4856,6 +4862,13 @@ void addRoutes(httplib::Server &svr) {
             // the user's names of data (as the lift spells globals)
             {
               auto img = cs->image();
+              // Crypto tables referenced in the pseudo C: clickable data links.
+              llvm::StringRef tCheck = *text;
+              if (tCheck.contains("aes_") || tCheck.contains("sha256_") ||
+                  tCheck.contains("md5_") || tCheck.contains("crc32")) {
+                for (auto &[a, cn] : service::scanCryptoTables(*img))
+                  byIdent.emplace(cn, a);
+              }
               for (auto &[a, n] : cs->names()) {
                 if (img->isExecutable(a) || img->bytesAt(a).empty())
                   continue;

@@ -1,0 +1,24 @@
+# Pseudo C readability idioms:
+# 1. Named tables print with their symbol/user name (`aes_te0[...]`) instead of `g_<addr>[...]`.
+# 2. Unnamed stack buffer addresses passed to calls split into `buf_XX[N]` locals.
+# 3. Consecutive copies of a constant string collapse into `strcpy(dst, "...")`.
+# 4. MSVC /GS stack canary prologue/epilogue is hidden.
+# 5. Guarded rotated loops lift `i < n` into the `for` header.
+# RUN: clang -O2 -fno-pie -nostdlib -shared -fPIC -fno-asynchronous-unwind-tables -fno-unroll-loops %S/../Inputs/pseudoc-idioms.c -o %t.so
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"lookup_named_table","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=TBL
+# TBL: aes_te0[(rdi >> 16) & 0xff]
+
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"stack_bufs_and_strcpy","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=STRCPY
+# STRCPY: uint8_t buf_
+# STRCPY: strcpy(buf_{{[0-9a-f]+}}, "Elimination");
+# STRCPY: use_bufs(buf_{{[0-9a-f]+}}, buf_{{[0-9a-f]+}}
+
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"with_canary","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=CANARY
+# CANARY-NOT: __security_check_cookie
+# CANARY: use_bufs(buf_{{[0-9a-f]+}}, rdi
+# CANARY: return rdi + 1;
+
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"rotated_for","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=LOOP
+# LOOP: for (i = 1; i < rdi; i += 2) {
+# LOOP-NOT: break;
+# LOOP: }

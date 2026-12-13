@@ -41,6 +41,7 @@ endif()
 add_mlir_library(KraftwerkService
   Analysis.cpp
   ArgNotes.cpp
+  CryptoTables.cpp
   DexSession.cpp
   DexTools.cpp
   JsSession.cpp

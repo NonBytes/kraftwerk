@@ -1,0 +1,22 @@
+# Standard cryptographic S-boxes and lookup tables (AES S-box, AES Te0..Te3,
+# SHA-256 K, CRC32) are detected by exact byte match and named in pseudo C
+# even when table symbols are stripped.
+# RUN: %python %S/../Inputs/make-crypto-c.py %t.c
+# RUN: clang -O2 -fPIC -nostdlib -shared -fno-asynchronous-unwind-tables %t.c -o %t.so
+# RUN: llvm-objcopy --strip-unneeded %t.so
+
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"use_sbox","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=SBOX
+# SBOX: aes_sbox[
+
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"use_aes_round","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=AES
+# AES: aes_te0[
+# AES: aes_te1[
+
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"use_aes_last","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=LAST
+# LAST: aes_te0[
+
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"use_sha256","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=SHA
+# SHA: sha256_k[
+
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"use_crc32","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=CRC
+# CRC: crc32_table[

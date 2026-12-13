@@ -221,6 +221,7 @@ class Printer {
   // Kraftwerk: the printed names of values (printPseudoC's `values`).
   const std::map<const llvm::Value *, std::string> &Names() const { return names; }
   kraftwerk::service::StringReader read_string;
+  kraftwerk::service::NameReader name_of;
   bool uses_null = false;
   // Kraftwerk: induction variables of loops (header -> IV), detected before
   // naming; disabled_ivs are headers a goto reaches (the for's init and
@@ -1230,7 +1231,7 @@ class Printer {
     if (!llvm::isa<llvm::ConstantInt>(base))
       std::swap(base, off);
     auto *bc = llvm::dyn_cast<llvm::ConstantInt>(base);
-    if (!bc || bc->getBitWidth() > 64 || bc->getZExtValue() < 0x10000 || llvm::isa<llvm::Constant>(off))
+    if (!bc || bc->getBitWidth() > 64 || bc->getZExtValue() < 0x100 || llvm::isa<llvm::Constant>(off))
       return std::nullopt;
     if (auto *z = llvm::dyn_cast<llvm::ZExtInst>(off))
       off = z->getOperand(0);
@@ -1289,8 +1290,14 @@ class Printer {
       if (part % es)
         return std::nullopt;
     }
-    // As the lift names globals (g_<ADDR>), which the Studio links to data.
-    Expr elem{"g_" + llvm::utohexstr(addr, true) + "[" + idx->s + "]", kPrimary};
+    // Use the user's/symbol's name for the table when available, else g_<ADDR>
+    // (both are linked to data by Studio).
+    std::string tname = name_of ? name_of(addr) : std::string();
+    if (tname.empty() && addr < 0x10000)
+      return std::nullopt;
+    if (tname.empty())
+      tname = "g_" + llvm::utohexstr(addr, true);
+    Expr elem{tname + "[" + idx->s + "]", kPrimary};
     if (S == es)
       return elem;
     if (part)
@@ -1803,6 +1810,344 @@ class Printer {
       l.name = rel > 0 ? "local_" + llvm::utohexstr(uint64_t(rel), true)
                : rel == 0 ? "retaddr"
                           : "arg_" + llvm::utohexstr(uint64_t(-rel), true);
+    }
+  }
+  // Kraftwerk: MSVC /GS stack canary (__security_cookie / __security_check_cookie),
+  // separate local stack buffers (buf_XX), and inline strcpy from constant strings.
+  struct StackBuf {
+    int64_t off = 0;
+    uint64_t size = 0;
+    std::string name;
+  };
+  struct InlineStrcpy {
+    const llvm::Value *dst = nullptr;
+    std::string text;
+    bool wide = false;
+  };
+  std::set<const llvm::Instruction *> hidden_insts;
+  std::map<const llvm::ReturnInst *, const llvm::Value *> ret_override;
+  std::set<int64_t> canary_slots;
+  std::map<int64_t, StackBuf> stack_bufs;
+  std::set<int64_t> used_stack_bufs;
+  std::map<const llvm::StoreInst *, InlineStrcpy> inline_strcpys;
+
+  // Constant data address of a GlobalVariable (g_<addr> via metadata) or
+  // constant integer/inttoptr pointer, for canary & inline-strcpy detection.
+  static std::optional<uint64_t> ConstDataAddr(const llvm::Value *v) {
+    if (!v)
+      return std::nullopt;
+    if (auto *ce = llvm::dyn_cast<llvm::ConstantExpr>(v);
+        ce && (ce->getOpcode() == llvm::Instruction::IntToPtr ||
+               ce->getOpcode() == llvm::Instruction::PtrToInt))
+      v = ce->getOperand(0);
+    else if (auto *ip = llvm::dyn_cast<llvm::IntToPtrInst>(v))
+      v = ip->getOperand(0);
+    if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(v);
+        ci && (ci->getBitWidth() == 32 || ci->getBitWidth() == 64) && ci->getZExtValue() >= 0x100)
+      return ci->getZExtValue();
+    if (auto *gv = llvm::dyn_cast<llvm::GlobalVariable>(v)) {
+      if (auto *md = gv->getMetadata("kraftwerk.data_addr"); md && md->getNumOperands() == 1)
+        if (auto *cm = llvm::dyn_cast<llvm::ConstantAsMetadata>(md->getOperand(0)))
+          if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(cm->getValue()))
+            return k->getZExtValue();
+    }
+    return std::nullopt;
+  }
+
+  // Hide MSVC /GS stack cookie prologue/epilogue:
+  //   *(uint64_t *)(stack + slot) = (stack + frame) ^ cookie;
+  //   ...
+  //   __security_check_cookie(*(uint64_t *)(stack + slot) ^ (stack + frame));
+  void FindStackCanary() {
+    if (flat || !stack_base)
+      return;
+    for (auto &inst : F.getEntryBlock()) {
+      auto *st = llvm::dyn_cast<llvm::StoreInst>(&inst);
+      if (!st || !st->getValueOperand()->getType()->isIntegerTy(64))
+        continue;
+      auto slotOff = StackOff(st->getPointerOperand());
+      if (!slotOff || *slotOff >= entry_rsp)
+        continue;
+      auto *xr = llvm::dyn_cast<llvm::BinaryOperator>(st->getValueOperand());
+      if (!xr || xr->getOpcode() != llvm::Instruction::Xor)
+        continue;
+      std::optional<int64_t> frameOff;
+      const llvm::LoadInst *cookieLd = nullptr;
+      for (int side = 0; side < 2; ++side) {
+        auto fo = IntOff(xr->getOperand(side));
+        auto *ld = llvm::dyn_cast<llvm::LoadInst>(xr->getOperand(1 - side));
+        if (fo && *fo < *slotOff && ld && ld->getType()->isIntegerTy(64)) {
+          frameOff = *fo;
+          cookieLd = ld;
+          break;
+        }
+      }
+      if (!frameOff || !cookieLd)
+        continue;
+      // Verify every other access to slotOff is a load XORed with frameOff
+      // and passed as the sole argument to a 1-arg check call.
+      bool ok = true;
+      std::vector<const llvm::CallInst *> checks;
+      for (auto &bb : F) {
+        for (auto &i : bb) {
+          if (&i == st)
+            continue;
+          if (auto *s2 = llvm::dyn_cast<llvm::StoreInst>(&i)) {
+            if (auto o = StackOff(s2->getPointerOperand()); o && *o == *slotOff)
+              ok = false;
+          } else if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(&i)) {
+            auto o = StackOff(ld->getPointerOperand());
+            if (!o || *o != *slotOff)
+              continue;
+            if (!ld->hasOneUse()) {
+              ok = false;
+              continue;
+            }
+            auto *x2 = llvm::dyn_cast<llvm::BinaryOperator>(*ld->user_begin());
+            if (!x2 || x2->getOpcode() != llvm::Instruction::Xor || !x2->hasOneUse()) {
+              ok = false;
+              continue;
+            }
+            const llvm::Value *other = x2->getOperand(0) == ld ? x2->getOperand(1) : x2->getOperand(0);
+            auto fo2 = IntOff(other);
+            auto *cc = llvm::dyn_cast<llvm::CallInst>(*x2->user_begin());
+            if (!fo2 || *fo2 != *frameOff || !cc || cc->arg_size() != 1 || cc->getArgOperand(0) != x2) {
+              ok = false;
+              continue;
+            }
+            // Only hide if check call is unused or directly returned.
+            if (!cc->use_empty()) {
+              if (!cc->hasOneUse() || !llvm::isa<llvm::ReturnInst>(*cc->user_begin())) {
+                ok = false;
+                continue;
+              }
+            }
+            checks.push_back(cc);
+          }
+        }
+      }
+      if (!ok || checks.empty())
+        continue;
+      canary_slots.insert(*slotOff);
+      hidden_insts.insert(st);
+      for (const llvm::CallInst *cc : checks) {
+        hidden_insts.insert(cc);
+        if (cc->hasOneUse()) {
+          auto *rt = llvm::cast<llvm::ReturnInst>(*cc->user_begin());
+          // __security_check_cookie preserves rax: if there was a call right
+          // before the cookie load in this block, return its value instead.
+          const llvm::Value *prevRet = nullptr;
+          for (const llvm::Instruction *p = cc->getPrevNode(); p; p = p->getPrevNode()) {
+            if (auto *pc = llvm::dyn_cast<llvm::CallInst>(p);
+                pc && pc != cc && !pc->getType()->isVoidTy() && !hidden_insts.count(pc)) {
+              if (const llvm::Function *f = Callee(pc); !f || !f->isIntrinsic()) {
+                prevRet = pc;
+                break;
+              }
+            }
+          }
+          ret_override[rt] = prevRet;
+        }
+      }
+      break;
+    }
+  }
+
+  // Split unnamed stack buffer addresses passed to calls into distinct local
+  // byte arrays (buf_XX[N]) instead of raw `stack + 0xff..` offsets.
+  void FindStackBufs() {
+    if (flat || !stack_base)
+      return;
+    std::set<int64_t> starts, bounds;
+    bounds.insert(entry_rsp);
+    for (int64_t cs : canary_slots)
+      bounds.insert(cs);
+    for (auto &[off, l] : locals)
+      if (!l.mixed)
+        bounds.insert(off);
+    for (auto &bb : F) {
+      for (auto &i : bb) {
+        if (hidden_insts.count(&i))
+          continue;
+        if (StructName(&i)) {
+          auto o = StackOff(&i);
+          if (!o)
+            o = IntOff(&i);
+          if (o)
+            bounds.insert(*o);
+          continue;
+        }
+        if (auto *c = llvm::dyn_cast<llvm::CallBase>(&i)) {
+          for (const llvm::Value *a : c->args()) {
+            if (StructName(a) || LocalAt(a))
+              continue;
+            auto o = StackOff(a);
+            if (!o)
+              o = IntOff(a);
+            if (o && *o < entry_rsp && !canary_slots.count(*o)) {
+              starts.insert(*o);
+              bounds.insert(*o);
+            }
+          }
+        }
+      }
+    }
+    for (int64_t off : starts) {
+      auto next = bounds.upper_bound(off);
+      if (next == bounds.end() || *next <= off)
+        continue;
+      uint64_t sz = uint64_t(*next - off);
+      if (!sz || sz > 65536)
+        continue;
+      std::string name = "buf_" + llvm::utohexstr(uint64_t(entry_rsp - off), true);
+      stack_bufs[off] = {off, sz, std::move(name)};
+    }
+  }
+
+  std::optional<Expr> StackBufExpr(const llvm::Value *v, bool recordUse = false) {
+    if (stack_bufs.empty() || !v || v == stack_base || StructName(v))
+      return std::nullopt;
+    if (!llvm::isa<llvm::Instruction>(v) && !llvm::isa<llvm::GEPOperator>(v))
+      return std::nullopt;
+    auto off = StackOff(v);
+    if (!off)
+      off = IntOff(v);
+    if (!off)
+      return std::nullopt;
+    auto it = stack_bufs.upper_bound(*off);
+    if (it == stack_bufs.begin())
+      return std::nullopt;
+    --it;
+    if (*off < it->second.off || *off >= it->second.off + int64_t(it->second.size))
+      return std::nullopt;
+    if (recordUse)
+      used_stack_bufs.insert(it->first);
+    const int64_t d = *off - it->second.off;
+    if (d == 0)
+      return Expr{it->second.name, kPrimary};
+    return Bin({it->second.name, kPrimary}, "+", {Hex(uint64_t(d)), kPrimary}, kAdditive);
+  }
+
+  // Collapse consecutive stores copying a constant string into a buffer
+  // (e.g. `*(uint64_t *)dst = g_...; *(uint32_t *)(dst + 8) = g_...;` or
+  // inline integer literals) into `strcpy(dst, "...")` / `wcscpy(dst, L"...")`.
+  void FindInlineStrcpy() {
+    if (flat)
+      return;
+    // Decompose a store destination into (base, constant byte offset).
+    auto dstBaseOff = [&](const llvm::Value *ptr) -> std::pair<const llvm::Value *, int64_t> {
+      if (auto o = StackOff(ptr))
+        return {stack_base, *o};
+      const llvm::Value *x = ptr;
+      if (auto *ip = llvm::dyn_cast<llvm::IntToPtrInst>(x))
+        x = ip->getOperand(0);
+      int64_t off = 0;
+      if (auto *add = llvm::dyn_cast<llvm::BinaryOperator>(x);
+          add && add->getOpcode() == llvm::Instruction::Add)
+        if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(add->getOperand(1))) {
+          off = k->getSExtValue();
+          x = add->getOperand(0);
+        }
+      return {x, off};
+    };
+    for (auto &bb : F) {
+      std::vector<const llvm::StoreInst *> stores;
+      for (auto &i : bb) {
+        if (hidden_insts.count(&i))
+          continue;
+        if (auto *s = llvm::dyn_cast<llvm::StoreInst>(&i);
+            s && !DeadStore(s) && !IsPCPointer(s->getPointerOperand()))
+          stores.push_back(s);
+        else if (i.mayWriteToMemory()) {
+          // A call or unknown store breaks a contiguous run.
+          stores.push_back(nullptr);
+        }
+      }
+      for (size_t k = 0; k < stores.size(); ++k) {
+        const llvm::StoreInst *s0 = stores[k];
+        if (!s0)
+          continue;
+        auto [base0, off0] = dstBaseOff(s0->getPointerOperand());
+        // Case A: loads from consecutive constant addresses of a string.
+        auto srcAddrOf = [&](const llvm::StoreInst *s) -> std::optional<uint64_t> {
+          auto *ld = llvm::dyn_cast<llvm::LoadInst>(s->getValueOperand());
+          if (!ld || !ld->getType()->isIntegerTy())
+            return std::nullopt;
+          return ConstDataAddr(ld->getPointerOperand());
+        };
+        if (read_string) {
+          if (auto src0 = srcAddrOf(s0)) {
+            uint64_t w0 = DL.getTypeStoreSize(s0->getValueOperand()->getType()).getFixedValue();
+            uint64_t total = w0;
+            size_t end = k + 1;
+            while (end < stores.size() && stores[end]) {
+              auto [b, o] = dstBaseOff(stores[end]->getPointerOperand());
+              auto sa = srcAddrOf(stores[end]);
+              if (b != base0 || o != off0 + int64_t(total) || !sa || *sa != *src0 + total)
+                break;
+              total += DL.getTypeStoreSize(stores[end]->getValueOperand()->getType()).getFixedValue();
+              ++end;
+            }
+            if (total >= 4) {
+              if (auto ws = read_string(*src0, 4); ws && (ws->size() + 1) * 2 == total) {
+                inline_strcpys[s0] = {s0->getPointerOperand(), *ws, true};
+                for (size_t j = k + 1; j < end; ++j)
+                  hidden_insts.insert(stores[j]);
+                k = end - 1;
+                continue;
+              }
+              if (auto ns = read_string(*src0, 3); ns && ns->size() + 1 == total) {
+                inline_strcpys[s0] = {s0->getPointerOperand(), *ns, false};
+                for (size_t j = k + 1; j < end; ++j)
+                  hidden_insts.insert(stores[j]);
+                k = end - 1;
+                continue;
+              }
+            }
+          }
+        }
+        // Case B: consecutive stores of ConstantInt whose little-endian bytes
+        // form a NUL-terminated printable ASCII string of length >= 3.
+        if (auto *c0 = llvm::dyn_cast<llvm::ConstantInt>(s0->getValueOperand());
+            c0 && c0->getBitWidth() <= 64 && c0->getBitWidth() % 8 == 0) {
+          std::vector<uint8_t> bytes;
+          auto appendConst = [&](const llvm::ConstantInt *ci) {
+            uint64_t v = ci->getZExtValue();
+            unsigned n = ci->getBitWidth() / 8;
+            for (unsigned b = 0; b < n; ++b)
+              bytes.push_back(uint8_t((v >> (b * 8)) & 0xff));
+          };
+          appendConst(c0);
+          size_t end = k + 1;
+          while (end < stores.size() && stores[end]) {
+            auto [b, o] = dstBaseOff(stores[end]->getPointerOperand());
+            auto *ci = llvm::dyn_cast<llvm::ConstantInt>(stores[end]->getValueOperand());
+            if (b != base0 || o != off0 + int64_t(bytes.size()) || !ci ||
+                ci->getBitWidth() > 64 || ci->getBitWidth() % 8 != 0)
+              break;
+            appendConst(ci);
+            ++end;
+          }
+          if (bytes.size() >= 4 && bytes.back() == 0) {
+            bool printable = true;
+            for (size_t j = 0; j + 1 < bytes.size(); ++j) {
+              uint8_t ch = bytes[j];
+              if (ch >= 0x80 || (ch < 0x20 && ch != '\n' && ch != '\t' && ch != '\r')) {
+                printable = false;
+                break;
+              }
+            }
+            if (printable && (end > k + 1 || bytes.size() >= 5)) {
+              std::string text(bytes.begin(), bytes.end() - 1);
+              inline_strcpys[s0] = {s0->getPointerOperand(), std::move(text), false};
+              for (size_t j = k + 1; j < end; ++j)
+                hidden_insts.insert(stores[j]);
+              k = end - 1;
+              continue;
+            }
+          }
+        }
+      }
     }
   }
   // Kraftwerk: the instruction a printed line comes from (its address).
@@ -2932,6 +3277,8 @@ Expr Printer::Value(const llvm::Value *v) {
       return {"&" + ThisField(*off), kUnary};
   if (auto f = StructName(v))
     return {"&" + *f, kUnary};
+  if (auto b = StackBufExpr(v, /*recordUse=*/true))
+    return *b;
   if (auto *g = llvm::dyn_cast<llvm::GlobalValue>(v))  // Kraftwerk: globals by name
     return {"&" + GlobalName(g), kUnary};
   if (auto *i = llvm::dyn_cast<llvm::Instruction>(v)) {
@@ -4072,6 +4419,12 @@ void Printer::FoldAddresses() {
     if (plain || local)
       folded.insert(i);
   }
+  // Also fold stack buffer address computations (they print as `buf_XX`).
+  if (!stack_bufs.empty())
+    for (auto &bb : F)
+      for (auto &i : bb)
+        if (!folded.count(&i) && !StructName(&i) && StackBufExpr(&i))
+          folded.insert(&i);
 }
 
 // Kraftwerk: a parameter used only as the base of loads and stores of one
@@ -4148,6 +4501,8 @@ void Printer::DecideLiveness() {
   holds.clear();  // (in program order, as Print goes)
   for (auto &bb : F) {
     for (auto &i : bb) {
+      if (hidden_insts.count(&i))
+        continue;
       if (auto *kc = KeptCall(&i)) {
         need(&i);
         // typed: what goes into c is what it passes by; the arguments are its own
@@ -4169,7 +4524,12 @@ void Printer::DecideLiveness() {
       }
       if (auto *s = llvm::dyn_cast<llvm::StoreInst>(&i)) {
         if (!IsPCPointer(s->getPointerOperand()) && !DeadStore(s)) {
-          need(&i);
+          if (auto it = inline_strcpys.find(s); it != inline_strcpys.end()) {
+            live.insert(s);
+            need(it->second.dst);
+          } else {
+            need(&i);
+          }
         }
       } else if (IsFlatJump(&i)) {
         auto *c = llvm::cast<llvm::CallBase>(&i);
@@ -4181,7 +4541,10 @@ void Printer::DecideLiveness() {
           }
         }
       } else if (auto *rt = llvm::dyn_cast<llvm::ReturnInst>(&i)) {
-        if (!flat && rt->getReturnValue()) {
+        if (auto it = ret_override.find(rt); it != ret_override.end()) {
+          if (!flat && it->second)
+            need(it->second);
+        } else if (!flat && rt->getReturnValue()) {
           need(rt->getReturnValue());
         }
       } else if (auto *br = llvm::dyn_cast<llvm::BranchInst>(&i)) {
@@ -4243,6 +4606,9 @@ std::string Printer::Print() {
   flat = IsFlat();
   const bool multi = F.size() > 1;
   FindLocals();
+  FindStackCanary();
+  FindStackBufs();
+  FindInlineStrcpy();
   // Kraftwerk: loops and their induction variables before folding (the
   // back-edge use of an induction variable's next value is the for's step).
   llvm::DominatorTree DT(F);
@@ -4462,7 +4828,7 @@ std::string Printer::Print() {
   auto emitBlock = [&](const llvm::BasicBlock &bb) {
     for (auto &i : bb) {
       current = &i;
-      if (folded.count(&i) || llvm::isa<llvm::PHINode>(i) || llvm::isa<llvm::AllocaInst>(i) ||
+      if (hidden_insts.count(&i) || folded.count(&i) || llvm::isa<llvm::PHINode>(i) || llvm::isa<llvm::AllocaInst>(i) ||
           StructName(&i)) {
         continue;
       }
@@ -4539,6 +4905,12 @@ std::string Printer::Print() {
           pc_store[s->getPointerOperand()] = s->getValueOperand();
           continue;
         }
+        if (auto it = inline_strcpys.find(s); it != inline_strcpys.end()) {
+          c_headers.insert(it->second.wide ? "wchar.h" : "string.h");
+          stmt(std::string(it->second.wide ? "wcscpy(" : "strcpy(") + Value(it->second.dst).s + ", " +
+               (it->second.wide ? "L" : "") + CLiteral(it->second.text) + ");");
+          continue;
+        }
         Expr v = Value(s->getValueOperand());
         // A field with a constant set: the value by name (dwFlags =
         // STARTF_USESHOWWINDOW).
@@ -4572,8 +4944,10 @@ std::string Printer::Print() {
         continue;
       }
       if (auto *rt = llvm::dyn_cast<llvm::ReturnInst>(&i)) {
-        if (!flat && rt->getReturnValue()) {
-          const llvm::Value *rv = rt->getReturnValue();
+        const llvm::Value *rv = rt->getReturnValue();
+        if (auto it = ret_override.find(rt); it != ret_override.end())
+          rv = it->second;
+        if (!flat && rv) {
           Expr e = StringLiteral(rv).value_or(Value(rv));
           const llvm::Value *src = rv;  // Kraftwerk: a pointer variable as the integer result
           for (auto *c = llvm::dyn_cast<llvm::CastInst>(src); c && folded.count(c);
@@ -4939,7 +5313,8 @@ std::string Printer::Print() {
       auto emptySide = [&](const llvm::BasicBlock *to) {
         return to == j && edge(fromOf(to), to).empty();
       };
-      if (emptySide(t) && !emptySide(f)) {  // if (!c) { f }
+      if ((emptySide(t) && !emptySide(f)) ||
+          (loop && t == loop->header && f == loop->exit)) {  // prefer `if (leave) break;` over `if (stay) continue;`
         std::swap(t, f);
         std::swap(tFrom, fFrom);
         cond = tFrom == bb && fFrom == bb ? Negate(br->getCondition())
@@ -5119,17 +5494,80 @@ std::string Printer::Print() {
             for (const std::string &c : *copies)
               stmt(c);
         } else {
+          // Rotated for-loop recovery: if the loop has an IV, only exits at
+          // its latch via a relational comparison `iv.next < bound` (with
+          // loop-invariant bound), and its predecessor guards entry, lift
+          // `iv < bound` into the for-header.
+          std::string rotCond;
+          const llvm::BasicBlock *rotLatch = nullptr;
+          if (auto ivIt = ivs.find(bb); ivIt != ivs.end() && exit &&
+              L->getLoopLatch() && L->getExitingBlock() == L->getLoopLatch()) {
+            const llvm::BasicBlock *lat = L->getLoopLatch();
+            const llvm::BasicBlock *pre = L->getLoopPredecessor();
+            auto *lbr = llvm::dyn_cast<llvm::BranchInst>(lat->getTerminator());
+            auto *pbr = pre ? llvm::dyn_cast<llvm::BranchInst>(pre->getTerminator()) : nullptr;
+            if (pbr && !pbr->isConditional())
+              if (const llvm::BasicBlock *gp = pre->getSinglePredecessor())
+                pbr = llvm::dyn_cast<llvm::BranchInst>(gp->getTerminator());
+            if (lbr && lbr->isConditional() && pbr && pbr->isConditional() &&
+                doExitCopies(lat, exit, bb) &&
+                ((lbr->getSuccessor(0) == bb && lbr->getSuccessor(1) == exit) ||
+                 (lbr->getSuccessor(1) == bb && lbr->getSuccessor(0) == exit))) {
+              const bool stayTrue = lbr->getSuccessor(0) == bb;
+              if (auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(lbr->getCondition())) {
+                llvm::CmpInst::Predicate pred = stayTrue ? cmp->getPredicate() : cmp->getInversePredicate();
+                if (llvm::CmpInst::isRelational(pred)) {
+                  const llvm::Value *lhs = cmp->getOperand(0), *rhs = cmp->getOperand(1);
+                  for (const IV &iv : ivIt->second) {
+                    if (lhs != iv.next && rhs != iv.next)
+                      continue;
+                    if (rhs == iv.next) {
+                      std::swap(lhs, rhs);
+                      pred = llvm::CmpInst::getSwappedPredicate(pred);
+                    }
+                    auto *ri = llvm::dyn_cast<llvm::Instruction>(rhs);
+                    if (ri && L->contains(ri))
+                      continue;
+                    const bool sgn = llvm::CmpInst::isSigned(pred);
+                    const char *op = pred == llvm::CmpInst::ICMP_SLT || pred == llvm::CmpInst::ICMP_ULT ? "<"
+                                   : pred == llvm::CmpInst::ICMP_SLE || pred == llvm::CmpInst::ICMP_ULE ? "<="
+                                   : pred == llvm::CmpInst::ICMP_SGT || pred == llvm::CmpInst::ICMP_UGT ? ">"
+                                                                                                          : ">=";
+                    Expr lv = sgn ? Signed(iv.phi) : Expr{names[iv.phi], kPrimary};
+                    Expr rv = sgn ? Signed(rhs) : Value(rhs);
+                    rotCond = Bin(lv, op, rv, kRelational).s;
+                    rotLatch = lat;
+                    break;
+                  }
+                }
+              }
+            }
+          }
           current = &*bb->getFirstInsertionPt();
-          if (auto iv = ivs.find(bb); iv != ivs.end())
-            stmt(ForHeader(iv->second, ""));
-          else
-            stmt("for (;;) {");
-          indent += "    ";
-          if (const llvm::BasicBlock *next = node(bb, nullptr, &ctx))
-            region(next, nullptr, &ctx);
-          dropTrailing("continue;");
-          indent.resize(indent.size() - 4);
-          stmt("}");
+          if (rotLatch) {
+            stmt(ForHeader(ivs[bb], rotCond));
+            indent += "    ";
+            ctx.doLatch = rotLatch;
+            if (const llvm::BasicBlock *next = node(bb, nullptr, &ctx))
+              region(next, nullptr, &ctx);
+            dropTrailing("continue;");
+            indent.resize(indent.size() - 4);
+            stmt("}");
+            if (auto copies = doExitCopies(rotLatch, exit, bb))
+              for (const std::string &c : *copies)
+                stmt(c);
+          } else {
+            if (auto iv = ivs.find(bb); iv != ivs.end())
+              stmt(ForHeader(iv->second, ""));
+            else
+              stmt("for (;;) {");
+            indent += "    ";
+            if (const llvm::BasicBlock *next = node(bb, nullptr, &ctx))
+              region(next, nullptr, &ctx);
+            dropTrailing("continue;");
+            indent.resize(indent.size() - 4);
+            stmt("}");
+          }
         }
         if (!exit)
           return;  // several exits: each one a goto
@@ -5236,6 +5674,9 @@ std::string Printer::Print() {
   }
   for (const std::string &d : alloca_decls)  // Kraftwerk: the own stack
     out << "    " << d << "\n";
+  for (auto &[off, sb] : stack_bufs)
+    if (used_stack_bufs.count(off))
+      out << "    uint8_t " << sb.name << "[" << sb.size << "];\n";
   {  // Kraftwerk: its slots as locals (the read ones)
     std::map<std::string, std::vector<std::string>> byType;
     for (auto &[off, l] : locals)
@@ -5308,7 +5749,8 @@ std::string Arg(int argc, char **argv, const char *flag) {
 kraftwerk::service::PseudoC kraftwerk::service::printPseudoC(
     llvm::Function &f, uint64_t base, const std::vector<std::string> &paramTypes,
     const std::string &retType, const std::vector<std::string> &paramFirstFields,
-    const PrototypeDB *types, const StringReader &readString, uint64_t entry) {
+    const PrototypeDB *types, const StringReader &readString, uint64_t entry,
+    const NameReader &nameOf) {
   std::set<const llvm::BasicBlock *> disabled;
   std::string text;
   unsigned unsupported = 0;
@@ -5322,6 +5764,7 @@ kraftwerk::service::PseudoC kraftwerk::service::printPseudoC(
     p.types = types;
     p.entry_addr = entry;
     p.read_string = readString;
+    p.name_of = nameOf;
     p.disabled_ivs = disabled;
     if (auto a = f.getFnAttribute("kraftwerk.this_arg"); a.isValid()) {
       unsigned k = 0;
