@@ -21,6 +21,7 @@ import { TypesPane } from './components/TypesPane';
 import { DexDock } from './components/DexPanes';
 import { JsDock, useJsStatus } from './components/JsPanes';
 import { WasmDock, useWasmStatus } from './components/WasmPanes';
+import { ClrDock, useClrStatus } from './components/ClrPanes';
 import { ModelDock, useModelStatus } from './components/ModelPanes';
 import { JobsPane } from './components/JobsPane';
 import { SectionsPane } from './components/SectionsPane';
@@ -181,6 +182,7 @@ export function App() {
   const status = useStore((s) => s.status);
   const jsStatus = useJsStatus();
   const wasmStatus = useWasmStatus();
+  const clrStatus = useClrStatus();
   const modelStatus = useModelStatus();
   const cursor = useStore((s) => s.cursor);
   const func = useStore((s) => s.func);
@@ -251,13 +253,13 @@ export function App() {
     <div className="app">
       <Toolbar />
       <div className="dock">
-        {session?.kind === 'model' ? <ModelDock key={session.path} format={session.format ?? ''} /> : session?.kind === 'wasm' ? <WasmDock key={session.path} /> : session?.kind === 'js' ? <JsDock key={session.path} /> : session?.kind === 'dex' ? <DexDock key={session.path} /> : (
+        {session?.kind === 'model' ? <ModelDock key={session.path} format={session.format ?? ''} /> : session?.kind === 'wasm' ? <WasmDock key={session.path} /> : session?.kind === 'clr' ? <ClrDock key={session.path} /> : session?.kind === 'js' ? <JsDock key={session.path} /> : session?.kind === 'dex' ? <DexDock key={session.path} /> : (
           <DockviewReact components={components} onReady={onReady}
                          theme={{ name: 'kw', className: 'dockview-theme-kw' }} />
         )}
       </div>
       <div className="statusbar">
-        <span className="grow">{session?.kind === 'model' ? modelStatus : session?.kind === 'wasm' ? wasmStatus : session?.kind === 'js' ? jsStatus : status}</span>
+        <span className="grow">{session?.kind === 'model' ? modelStatus : session?.kind === 'wasm' ? wasmStatus : session?.kind === 'clr' ? clrStatus : session?.kind === 'js' ? jsStatus : status}</span>
         {session && <span>{session.format} · {session.name}{session.loader ? ' · loader applied' : ''}</span>}
         {session?.debugInfo && session.debugInfo.kind !== 'none' &&
           <a className="addr-link" style={{ fontFamily: 'inherit' }} title="Debug info…"
@@ -265,7 +267,7 @@ export function App() {
         {func && <span>{shownName(displayName(big(func.addr)))}</span>}
         {cursor !== null && <span>{hex(cursor)}</span>}
         {lift?.running && <span>lifting… {lift.elapsed.toFixed(1)}s</span>}
-        <span title="Keys">{session?.kind === 'model' ? 'click a finding to see where it is' : session?.kind === 'wasm' ? 'n rename function · Esc back' : session?.kind === 'js' ? 'n rename variable · Esc back' : 'F5 lift · Space graph · g goto · n rename · ; comment · x xrefs · Esc back'}</span>
+        <span title="Keys">{session?.kind === 'model' ? 'click a finding to see where it is' : session?.kind === 'wasm' ? 'n rename function · Esc back' : session?.kind === 'clr' ? 'click method to decompile · right-click for xrefs' : session?.kind === 'js' ? 'n rename variable · Esc back' : 'F5 lift · Space graph · g goto · n rename · ; comment · x xrefs · Esc back'}</span>
         <a className="addr-link" style={{ fontFamily: 'inherit' }} onClick={resetLayout}>reset layout</a>
         <span className="copyright">{COPYRIGHT}</span>
       </div>

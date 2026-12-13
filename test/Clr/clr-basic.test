@@ -1,0 +1,47 @@
+// RUN: %kraftwerk_clr %t.dll list | FileCheck %s --check-prefix=LIST
+// RUN: %kraftwerk_clr %t.dll il SumTo | FileCheck %s --check-prefix=IL
+// RUN: %kraftwerk_clr %t.dll decompile SumTo | FileCheck %s --check-prefix=CSHARP
+// RUN: %kraftwerk_clr %t.dll decompile SwitchDay | FileCheck %s --check-prefix=SWITCH
+// RUN: %kraftwerk_clr %t.dll decompile TryCatchExample | FileCheck %s --check-prefix=TRYCATCH
+// RUN: %kraftwerk_clr %t.dll decompile GetSecret --deobfuscate | FileCheck %s --check-prefix=DEOBF
+// RUN: %kraftwerk_clr %t.dll eval SumTo 10 | FileCheck %s --check-prefix=EVALSUM
+// RUN: %kraftwerk_clr %t.dll eval GetSecret | FileCheck %s --check-prefix=EVALSECRET
+// RUN: %kraftwerk_clr %t.dll verify-all | FileCheck %s --check-prefix=VERIFY
+
+// LIST: Assembly: Sample
+// LIST: type 0x02000002 KraftwerkTest.Sample
+// LIST: method 0x06000001 Add
+// LIST: method 0x06000002 SumTo
+// LIST: method 0x06000007 GetSecret
+
+// IL: .method public static int32 KraftwerkTest.Sample::SumTo(int32 n)
+// IL: .locals init (
+// IL: int32 total
+// IL: int32 i
+// IL: IL_0001:  ldc.i4.0
+
+// CSHARP: public static int SumTo(int n)
+// CSHARP: int total;
+// CSHARP: int i;
+// CSHARP: total = 0;
+// CSHARP: i = 1;
+// CSHARP: total = (total + i);
+
+// SWITCH: public static int SwitchDay(int x)
+// SWITCH: switch (
+// SWITCH: case 0:
+// SWITCH: case 1:
+// SWITCH: case 2:
+
+// TRYCATCH: public static int TryCatchExample(int a, int b)
+// TRYCATCH: Exception handlers: 1 clause(s)
+// TRYCATCH: (a / b)
+
+// DEOBF: public static string GetSecret()
+// DEOBF: "Hello"
+
+// EVALSUM: 55
+
+// EVALSECRET: "Hello"
+
+// VERIFY: Verified 8/8 IL methods (0 failed)

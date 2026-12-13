@@ -16,7 +16,7 @@ export interface SessionInfo {
    *  'wasm' for a WebAssembly module;
    *  'model' for an ML model file (path, name, format, verdict, pickles,
    *  templates, tensors). */
-  kind?: 'dex' | 'js' | 'wasm' | 'model';
+  kind?: 'dex' | 'js' | 'wasm' | 'clr' | 'model';
   verdict?: string; pickles?: number; templates?: number; tensors?: number;
   module?: boolean; lines?: number;
   dexFiles?: number; classes?: number; methods?: number;

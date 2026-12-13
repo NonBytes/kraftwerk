@@ -48,6 +48,8 @@ add_mlir_library(KraftwerkService
   JsTools.cpp
   WasmSession.cpp
   WasmTools.cpp
+  AssemblySession.cpp
+  ClrTools.cpp
   ModelSession.cpp
   ModelTools.cpp
   Disassembler.cpp
@@ -97,6 +99,10 @@ add_mlir_library(KraftwerkService
   KraftwerkWasm
   KraftwerkTargetWasm
   KraftwerkWasmToLLVM
+  KraftwerkClr
+  KraftwerkClrDialect
+  KraftwerkCil
+  KraftwerkClrToC
   KraftwerkML
   KraftwerkEmu
   KraftwerkMachToLLVM

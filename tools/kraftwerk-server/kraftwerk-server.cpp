@@ -20,6 +20,8 @@
 #include "kraftwerk/Service/ModelTools.h"
 #include "kraftwerk/Service/WasmSession.h"
 #include "kraftwerk/Service/WasmTools.h"
+#include "kraftwerk/Service/AssemblySession.h"
+#include "kraftwerk/Service/ClrTools.h"
 #include "kraftwerk/Service/VarNames.h"
 #include "kraftwerk/Service/JNI.h"
 #include "kraftwerk/Service/Disassembler.h"
@@ -571,6 +573,7 @@ struct State {
   std::shared_ptr<DexSession> dex; // a DEX/APK instead of a native binary
   std::shared_ptr<JsSession> js;   // a JavaScript file
   std::shared_ptr<WasmSession> wasm; // a WebAssembly module
+  std::shared_ptr<AssemblySession> clr; // a .NET assembly
   std::shared_ptr<ModelSession> model; // an ML model file
   std::map<std::string, std::shared_ptr<Job>> jobs;
   std::deque<std::string> jobOrder;
@@ -600,6 +603,10 @@ struct State {
   std::shared_ptr<WasmSession> currentWasm() {
     std::lock_guard<std::mutex> g(mu);
     return wasm;
+  }
+  std::shared_ptr<AssemblySession> currentClr() {
+    std::lock_guard<std::mutex> g(mu);
+    return clr;
   }
   std::shared_ptr<ModelSession> currentModel() {
     std::lock_guard<std::mutex> g(mu);
@@ -843,6 +850,18 @@ json::Value wasmSessionJson(WasmSession &w) {
                       {"exports", int64_t(w.module().exports.size())}};
 }
 
+json::Value clrSessionJson(AssemblySession &c) {
+  return json::Object{{"kind", "clr"},
+                      {"path", u8(c.path())},
+                      {"name", u8(c.name())},
+                      {"format", ".NET Assembly"},
+                      {"metadataVersion", u8(c.assembly().metadataVersion())},
+                      {"types", int64_t(c.types().size())},
+                      {"methods", int64_t(c.methodCount())},
+                      {"resources", int64_t(c.resources().size())},
+                      {"pinvokes", int64_t(c.pinvokes().size())}};
+}
+
 json::Value modelSessionJson(ModelSession &m) {
   const ml::ModelFile &f = m.file();
   return json::Object{{"kind", "model"},
@@ -860,6 +879,8 @@ json::Value currentSessionJson() {
     return modelSessionJson(*m);
   if (auto w = state.currentWasm())
     return wasmSessionJson(*w);
+  if (auto c = state.currentClr())
+    return clrSessionJson(*c);
   if (auto j = state.currentJs())
     return jsSessionJson(*j);
   if (auto d = state.currentDex())
@@ -881,6 +902,7 @@ bool openSession(const std::string &path, std::string &err) {
     std::lock_guard<std::mutex> g(state.mu);
     state.model = mp;
     state.wasm = nullptr;
+    state.clr = nullptr;
     state.js = nullptr;
     state.dex = nullptr;
     state.session = nullptr;
@@ -899,6 +921,7 @@ bool openSession(const std::string &path, std::string &err) {
     addRecentPath(path, "WebAssembly");
     std::lock_guard<std::mutex> g(state.mu);
     state.wasm = wp;
+    state.clr = nullptr;
     state.model = nullptr;
     state.js = nullptr;
     state.dex = nullptr;
@@ -918,6 +941,7 @@ bool openSession(const std::string &path, std::string &err) {
     addRecentPath(path, "JavaScript");
     std::lock_guard<std::mutex> g(state.mu);
     state.js = jp;
+    state.clr = nullptr;
     state.model = nullptr;
     state.wasm = nullptr;
     state.dex = nullptr;
@@ -937,12 +961,33 @@ bool openSession(const std::string &path, std::string &err) {
     addRecentPath(path, dp->format());
     std::lock_guard<std::mutex> g(state.mu);
     state.dex = dp;
+    state.clr = nullptr;
     state.model = nullptr;
     state.wasm = nullptr;
     state.js = nullptr;
     state.session = nullptr;
     state.results = {};
     if (state.liftAll) // lifts of the file that was open
+      state.liftAll->cancel = true;
+    return true;
+  }
+  if (AssemblySession::looksLikeDotNet(path)) {
+    auto c = AssemblySession::open(path);
+    if (!c) {
+      err = llvm::toString(c.takeError());
+      return false;
+    }
+    std::shared_ptr<AssemblySession> cp = std::move(*c);
+    addRecentPath(path, ".NET");
+    std::lock_guard<std::mutex> g(state.mu);
+    state.clr = cp;
+    state.model = nullptr;
+    state.wasm = nullptr;
+    state.js = nullptr;
+    state.dex = nullptr;
+    state.session = nullptr;
+    state.results = {};
+    if (state.liftAll)
       state.liftAll->cancel = true;
     return true;
   }
@@ -965,6 +1010,7 @@ bool openSession(const std::string &path, std::string &err) {
     }
     state.model = nullptr;
     state.wasm = nullptr;
+    state.clr = nullptr;
     state.dex = nullptr;
     state.js = nullptr;
     state.results = {};
@@ -4728,6 +4774,107 @@ void addRoutes(httplib::Server &svr) {
     sendJson(res, json::Object{{"ok", true}});
   });
 
+  // --- .NET assembly sessions ---
+  svr.Get("/api/clr/types", [](const httplib::Request &, httplib::Response &res) {
+    auto c = state.currentClr();
+    if (!c) return sendError(res, "no .NET assembly is open", 409);
+    json::Array arr;
+    for (const auto &t : c->types()) {
+      json::Array fields, methods;
+      for (const auto &f : t.fields)
+        fields.push_back(json::Object{{"rid", int64_t(f.rid)}, {"token", int64_t(f.token)},
+                                      {"name", u8(f.name)}, {"type", u8(f.type)},
+                                      {"flags", int64_t(f.flags)}});
+      for (const auto &m : t.methods)
+        methods.push_back(json::Object{{"rid", int64_t(m.rid)}, {"token", int64_t(m.token)},
+                                       {"name", u8(m.name)}, {"signature", u8(m.signature)},
+                                       {"flags", int64_t(m.flags)}, {"hasBody", m.hasBody},
+                                       {"isPInvoke", m.isPInvoke}});
+      arr.push_back(json::Object{{"rid", int64_t(t.rid)}, {"token", int64_t(t.token)},
+                                 {"ns", u8(t.ns)}, {"name", u8(t.name)},
+                                 {"fullName", u8(t.fullName)}, {"baseType", u8(t.baseType)},
+                                 {"flags", int64_t(t.flags)}, {"fields", std::move(fields)},
+                                 {"methods", std::move(methods)}});
+    }
+    sendJson(res, std::move(arr));
+  });
+  svr.Get("/api/clr/view", [](const httplib::Request &req, httplib::Response &res) {
+    auto c = state.currentClr();
+    if (!c) return sendError(res, "no .NET assembly is open", 409);
+    uint32_t rid = 0;
+    if (llvm::StringRef(req.get_param_value("method")).getAsInteger(0, rid))
+      return sendError(res, "bad method RID");
+    std::string kind = req.has_param("kind") ? req.get_param_value("kind") : "csharp";
+    bool deobf = !req.has_param("deobf") || req.get_param_value("deobf") != "0";
+    auto out = c->view(rid, kind, deobf);
+    sendJson(res, json::Object{{"ok", out.ok}, {"text", u8(out.text)},
+                               {"stats", u8(out.stats)}, {"error", u8(out.error)}});
+  });
+  svr.Get("/api/clr/strings", [](const httplib::Request &, httplib::Response &res) {
+    auto c = state.currentClr();
+    if (!c) return sendError(res, "no .NET assembly is open", 409);
+    json::Array arr;
+    for (const auto &[tok, val] : c->strings())
+      arr.push_back(json::Object{{"token", int64_t(tok)}, {"value", u8(val)}});
+    sendJson(res, std::move(arr));
+  });
+  svr.Get("/api/clr/resources", [](const httplib::Request &, httplib::Response &res) {
+    auto c = state.currentClr();
+    if (!c) return sendError(res, "no .NET assembly is open", 409);
+    json::Array arr;
+    for (const auto &r : c->resources())
+      arr.push_back(json::Object{{"rid", int64_t(r.rid)}, {"name", u8(r.name)},
+                                 {"size", int64_t(r.size)}, {"embedded", r.embedded}});
+    sendJson(res, std::move(arr));
+  });
+  svr.Get("/api/clr/pinvokes", [](const httplib::Request &, httplib::Response &res) {
+    auto c = state.currentClr();
+    if (!c) return sendError(res, "no .NET assembly is open", 409);
+    json::Array arr;
+    for (const auto &p : c->pinvokes())
+      arr.push_back(json::Object{{"methodRid", int64_t(p.methodRid)},
+                                 {"methodToken", int64_t(p.methodToken)},
+                                 {"method", u8(p.methodName)},
+                                 {"module", u8(p.moduleName)},
+                                 {"importName", u8(p.importName)}});
+    sendJson(res, std::move(arr));
+  });
+  svr.Get("/api/clr/xrefs", [](const httplib::Request &req, httplib::Response &res) {
+    auto c = state.currentClr();
+    if (!c) return sendError(res, "no .NET assembly is open", 409);
+    uint32_t tok = 0;
+    if (llvm::StringRef(req.get_param_value("token")).getAsInteger(0, tok))
+      return sendError(res, "bad token");
+    json::Array arr;
+    for (const auto &x : c->xrefs(tok))
+      arr.push_back(json::Object{{"methodRid", int64_t(x.methodRid)},
+                                 {"methodToken", int64_t(x.methodToken)},
+                                 {"method", u8(x.methodName)},
+                                 {"ilOffset", int64_t(x.ilOffset)},
+                                 {"kind", u8(x.kind)}});
+    sendJson(res, std::move(arr));
+  });
+  svr.Post("/api/clr/rename", [](const httplib::Request &req, httplib::Response &res) {
+    auto c = state.currentClr();
+    if (!c) return sendError(res, "no .NET assembly is open", 409);
+    auto body = parseBody(req, res);
+    if (!body) return;
+    auto tok = body->getInteger("token");
+    if (!tok || *tok < 0) return sendError(res, "missing token");
+    c->rename(static_cast<uint32_t>(*tok), body->getString("name").value_or("").str());
+    sendJson(res, json::Object{{"ok", true}});
+  });
+  svr.Post("/api/clr/comment", [](const httplib::Request &req, httplib::Response &res) {
+    auto c = state.currentClr();
+    if (!c) return sendError(res, "no .NET assembly is open", 409);
+    auto body = parseBody(req, res);
+    if (!body) return;
+    auto tok = body->getInteger("token");
+    if (!tok || *tok < 0) return sendError(res, "missing token");
+    c->setComment(static_cast<uint32_t>(*tok), body->getString("comment").value_or("").str());
+    sendJson(res, json::Object{{"ok", true}});
+  });
+
   svr.Get("/api/extra", [](const httplib::Request &req, httplib::Response &res) {
     if (auto m = state.currentModel()) {
       std::string v = m->extra(req.get_param_value("key"));
@@ -4735,6 +4882,10 @@ void addRoutes(httplib::Server &svr) {
     }
     if (auto w = state.currentWasm()) {
       std::string v = w->extra(req.get_param_value("key"));
+      return res.set_content(v.empty() ? "null" : v, "application/json");
+    }
+    if (auto c = state.currentClr()) {
+      std::string v = c->extra(req.get_param_value("key"));
       return res.set_content(v.empty() ? "null" : v, "application/json");
     }
     if (auto j = state.currentJs()) {
@@ -4762,6 +4913,10 @@ void addRoutes(httplib::Server &svr) {
     }
     if (auto w = state.currentWasm()) {
       w->setExtra(req.get_param_value("key"), req.body);
+      return sendJson(res, json::Object{{"ok", true}});
+    }
+    if (auto c = state.currentClr()) {
+      c->setExtra(req.get_param_value("key"), req.body);
       return sendJson(res, json::Object{{"ok", true}});
     }
     if (auto j = state.currentJs()) {
@@ -6043,6 +6198,23 @@ int main(int argc, char **argv) {
       std::string out = runWasmTool(wctx, oneTool, oneToolArgs);
       llvm::outs() << out;
       return llvm::StringRef(out).starts_with("error:") ? 1 : 0;
+    }
+    if (!oneTool.empty() && AssemblySession::looksLikeDotNet(inputFile)) {
+      auto c = AssemblySession::open(inputFile);
+      if (!c) {
+        llvm::errs() << inputFile << ": " << llvm::toString(c.takeError()) << "\n";
+        return 1;
+      }
+      auto parsed = json::parse(oneToolArgs.empty() ? std::string("{}")
+                                                    : oneToolArgs.getValue());
+      json::Object argsObj;
+      if (parsed && parsed->getAsObject())
+        argsObj = *parsed->getAsObject();
+      else if (!parsed)
+        llvm::consumeError(parsed.takeError());
+      json::Value out = runClrTool(**c, oneTool, argsObj);
+      llvm::outs() << formatv("{0:2}\n", out);
+      return 0;
     }
     if (!oneTool.empty() && JsSession::looksLikeJs(inputFile)) {
       auto j = JsSession::open(inputFile);
