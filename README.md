@@ -6,18 +6,19 @@
 
 <p align="center">
   An MLIR-based lifter and deobfuscator for obfuscated code.<br>
-  x86-64 · i386 · AArch64 · ARMv7 · eBPF · Android DEX · Java (JVM) · JavaScript · WebAssembly<br>
-  ELF · PE · Mach-O (macOS, iOS) · eBPF ELF · APK / DEX · JAR / .class · JS / HTML · Wasm
+  x86-64 · i386 · AArch64 · ARMv7 · eBPF · .NET (CIL) · Android DEX · Java (JVM) · JavaScript · WebAssembly<br>
+  ELF · PE · COFF .lib · Mach-O (macOS, iOS) · eBPF ELF · .NET / Single-File · APK / DEX · JAR / .class · JS / HTML · Wasm · ML Models
 </p>
 
 ---
 
-Kraftwerk lifts machine code (x86-64, i386, AArch64, ARMv7, eBPF), Dalvik and
-JVM bytecode, JavaScript and WebAssembly into MLIR, simplifies it there, and
-gives you LLVM IR, pseudo C, Java or deobfuscated JavaScript back. It is built
-for code that does not want to be read: computed jumps, opaque predicates,
-mixed boolean-arithmetic (MBA), encrypted strings, flattened control flow and
-virtual-machine protection.
+Kraftwerk lifts machine code (x86-64, i386, AArch64, ARMv7, eBPF), .NET CIL,
+Dalvik and JVM bytecode, JavaScript and WebAssembly into MLIR, simplifies it
+there, and gives you LLVM IR, pseudo C, pseudo C#, Java or deobfuscated
+JavaScript back. It also performs static safety analysis on ML model files. It
+is built for code that does not want to be read: computed jumps, opaque
+predicates, mixed boolean-arithmetic (MBA), encrypted strings, flattened
+control flow and virtual-machine protection.
 
 - **Exact lifting.** Registers are SSA values from the first instruction;
   flags are lazy; memory is an explicit token chain. Semantics are
@@ -39,6 +40,15 @@ virtual-machine protection.
   are lifted through a `wasm` dialect with shadow-stack promotion, `br_table`
   unflattening, constant data-segment folding, sandboxed `start`/constructor
   execution and SiMBA++/Z3 simplification.
+- **.NET / CIL lifting & deobfuscation**: ECMA-335 metadata reader (including
+  .NET single-file bundles and Portable PDBs), `clr` MLIR dialect, CIL lifter,
+  abstract interpreter, string/control-flow deobfuscation and pseudo-C# output.
+- **Crypto, GUID & C++ RTTI recovery**: detects common S-boxes, tables and IVs
+  (AES, DES, SHA-256/512, etc.), crypto library structs (OpenSSL, mbedTLS,
+  LibTomMath, wolfSSL, Crypto++), Windows GUIDs (binary and string forms),
+  C++ RTTI/vtables, and PDB/DWARF debug info (types, prototypes, locals, lines).
+- **ML model safety checks**: static inspection of pickle/PyTorch, TorchScript,
+  NumPy/joblib, GGUF, safetensors, ONNX and Keras files without executing them.
 - **VM devirtualization**: a native, JavaScript or WebAssembly function that
   runs an interpreter over constant bytecode is evaluated through it; the
   recovered program is kept in the IR as a `vm` dialect.
@@ -97,6 +107,12 @@ kraftwerk-js --deobfuscate obfuscated.js
 
 # Lift and deobfuscate a WebAssembly module to pseudo C
 kraftwerk-wasm --deobfuscate --emit=c module.wasm
+
+# Lift and deobfuscate a .NET assembly to pseudo C#
+kraftwerk-clr --deobfuscate --emit=cs app.dll
+
+# Inspect an ML model file for unsafe payloads
+kraftwerk-model model.pt
 ```
 
 Every tool prints its options with `--help`.
@@ -355,6 +371,8 @@ kraftwerk-java --emit=bytecode|jir|jni|llvm app.jar      # other Java views
 kraftwerk-js --deobfuscate --emit=jsir-ssa|vmir|libraries app.js
 kraftwerk-js --deobfuscate --extract-wasm=out/ bundle.js # unpack embedded .wasm
 kraftwerk-wasm --deobfuscate --run-start --emit=wat|ir|vmir|c|strings|libraries app.wasm
+kraftwerk-clr --deobfuscate --emit=il|clr|cs app.dll     # .NET IL, clr IR or pseudo C#
+kraftwerk-model --fail-on=dangerous checkpoint.pth       # ML model safety check
 ```
 
 Does a binary contain the fix for a CVE?
@@ -375,9 +393,14 @@ serves the UI; nothing leaves your machine.
 
 - Functions (with automatic feature tags: `aes`, `sha256`, `sha512`, `rc4`,
   `tea`, `crc32`, `crypto`, `VM`, `obf`, `MBA` (and `deobf` once a lift simplified it), `simd`, `syscall`, `anti-dbg`),
-  strings, imports and exports; linear disassembly, graph and hex views with
-  rename (`n`, also variables and parameters in the pseudo C), comment (`;`),
-  xrefs (`x`), clickable callee navigation in pseudo C, and back/forward.
+  strings (ASCII and Unicode with data xrefs), imports, exports, **Crypto**
+  (tables, IVs, crypto functions) and **GUIDs** panes, plus **Types** and
+  PDB/DWARF debug info (with file open/drop dialog); linear disassembly, graph
+  and hex views with rename (`n`, also variables and parameters in the pseudo C),
+  comment (`;`), xrefs (`x`), clickable callee navigation in pseudo C, and
+  back/forward.
+- Native binaries (ELF, PE, Mach-O, Windows COFF `.lib` archives and minidumps
+  `.dmp`) with C++ RTTI/vtable resolution and demangled callee names.
 - Output tabs for pseudo C, `mach`, LLVM IR, optimized LLVM IR, recompiled
   assembly and diagnostics, synced to the listing.
 - Lift options in the toolbar: ABI (including `ebpf`), resolve, MBA,
@@ -388,6 +411,11 @@ serves the UI; nothing leaves your machine.
   Linux, `~/Library/Application Support/kraftwerk/projects` on macOS,
   `%LOCALAPPDATA%\kraftwerk\projects` on Windows; `--project-dir=DIR` or
   `beside` for `BINARY.kraftwerk.db` next to the binary).
+- .NET / CIL assemblies (`.dll`, `.exe`, single-file bundles, Portable PDBs)
+  with types/methods, IL, `clr` IR, pseudo-C# views and deobfuscation.
+- ML model files (`.pt`, `.pth`, `.ckpt`, `.gguf`, `.safetensors`, `.onnx`,
+  `.keras`, `.h5`, `.pkl`, `.joblib`) with static safety findings and tensor
+  inspection.
 - Android APKs / DEX files and Java `.class` / `.jar` / `.war` archives with
   Java, smali / JVM bytecode, `jir`, JNI C and LLVM IR views and a
   deobfuscate switch.
@@ -449,18 +477,18 @@ build/bin/kraftwerk-difftest app --abi=sysv --resolve --func=foo:ptr,small
 ## How it works
 
 ```
-  binary · eBPF / APK · JAR · .class / JS · HTML / Wasm
-       │  decode / parse (Zydis, LLVM MC, own eBPF / DEX / JVM / ES2024 / Wasm readers)
+  binary · .lib · eBPF / .NET / APK · JAR · .class / JS · HTML / Wasm
+       │  decode / parse (Zydis, LLVM MC, own eBPF / CIL / DEX / JVM / ES2024 / Wasm readers)
        ▼
-  mach / dex · jvm / js / wasm   SSA values, lazy flags, explicit memory / environments
+  mach / clr / dex · jvm / js / wasm   SSA values, lazy flags, explicit memory / environments
        │  resolve indirect jumps (iterate lift + simplify), stack promotion,
        │  calling conventions, string decoding, unflattening, MBA (SiMBA++),
        │  devirtualization (vm)
        ▼
-  arith / cf / jir / js          plain MLIR, simplified by the standard passes
+  arith / cf / clr / jir / js          plain MLIR, simplified by the standard passes
        │
        ▼
-  LLVM IR / JS  ──►  pseudo C · Java · deobfuscated JS · recompiled assembly
+  LLVM IR / CLR / JS  ──►  pseudo C · pseudo C# · Java · deobfuscated JS · recompiled assembly
 ```
 
 Each step stays exact: what cannot be proven is left explicit (an
@@ -474,6 +502,7 @@ that is not devirtualized, with the reason) instead of being guessed.
   deobfuscation, VM devirtualization, Studio)
 - [`docs/design.md`](docs/design.md): the design
 - [`docs/vm-dialect.md`](docs/vm-dialect.md): VM devirtualization
+- [`docs/dotnet-design.md`](docs/dotnet-design.md): the .NET / CIL front end and deobfuscator
 - [`docs/dex-design.md`](docs/dex-design.md): the Android DEX front end
 - [`docs/js-design.md`](docs/js-design.md): the JavaScript front end and deobfuscator
 - [`docs/wasm-design.md`](docs/wasm-design.md): the WebAssembly front end and deobfuscator
