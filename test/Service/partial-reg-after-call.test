@@ -1,0 +1,21 @@
+# Partial-register write into a caller-saved register clobbered by a prior
+# call (e.g. `call strncmp; ...; mov dil, 1` merged with `xor edi, edi`):
+# freezing the clobbered register prevents `(poison & ~0xff) | 1` from
+# collapsing the phi to 0 and dead-eliminating the `strncmp` call.
+# Also checks automatic string-literal printing (narrow, wide, writable
+# unnamed globals, and ternary).
+# RUN: clang -O2 -fPIC -nostdlib -shared -fno-asynchronous-unwind-tables %S/../Inputs/partial-reg-after-call.c -o %t.so
+# RUN: llvm-objcopy --strip-symbol=rw_str %t.so
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"check_and_pass","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=PARTIAL
+# PARTIAL: strncmp(
+# PARTIAL: if (
+# PARTIAL: rdx[0] == 0
+# PARTIAL: sink_bool(
+# PARTIAL-NOT: sink_bool(0)
+
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"call_strings","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=STRS
+# STRS: ext_sink("hello world", L"wide message",
+# STRS: ext_sink("GameMode", "another",
+
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"pick_string","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=PICK
+# PICK: ? "disabled" : "enabled"

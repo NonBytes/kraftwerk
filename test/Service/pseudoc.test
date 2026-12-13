@@ -22,8 +22,9 @@
 # unroller stay off for the views (the binary's loops, not new ones).
 # RUN: clang -O2 -fno-builtin -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables -fno-vectorize -fno-slp-vectorize -fno-unroll-loops %S/../Inputs/loops.c -o %t.loops
 # RUN: kraftwerk-server %t.loops --tool=lift --tool-args='{"addr":"sum","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=SUM
+# SUM: uint64_t sum(uint32_t *rdi, uint64_t rsi) {
 # SUM: for (i = 0; ; i++) {
-# SUM-NEXT: = (uint64_t)(int64_t)(int32_t)*(uint32_t *)((i << 2) + rdi) * 3 +
+# SUM-NEXT: = (uint64_t)(int64_t)(int32_t)rdi[i] * 3 +
 # SUM-NEXT: if (rsi == i + 1) {
 # SUM-NOT: vec
 # RUN: kraftwerk-server %t.loops --tool=lift --tool-args='{"addr":"fill2d","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=NEST

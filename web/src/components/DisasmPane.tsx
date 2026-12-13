@@ -70,7 +70,13 @@ export function Operands({ insn, onFollow }: { insn: Insn; onFollow: (a: bigint)
   if (insn.kind === 'data') return <DataOperands insn={insn} onFollow={onFollow} />;
   const sp = insn.text.indexOf(' ');
   if (sp < 0) return null;
-  const ops = insn.text.slice(sp + 1);
+  let ops = insn.text.slice(sp + 1);
+  // IDA style: `lea rdx, aName` instead of `lea rdx, qword ptr [aName]`.
+  if (insn.mnemonic === 'lea' && insn.ref) {
+    const refAddr = big(insn.ref);
+    ops = ops.replace(/(?:(?:byte|word|dword|qword|tbyte|xmmword|ymmword|zmmword)\s+ptr\s+)?\[(0x[0-9a-f]+)\]/gi,
+      (m, h) => (big(h) === refAddr ? h : m));
+  }
   const parts: ReactNode[] = [];
   let k = 0;
   for (const m of ops.matchAll(TOKEN)) {
@@ -81,7 +87,7 @@ export function Operands({ insn, onFollow }: { insn: Insn; onFollow: (a: bigint)
       if (isTarget || isRef) {
         const a = big(tok);
         const name = shownName((isTarget ? insn.targetName : insn.refName) ?? getState().names.get(a));
-        const shown = name ?? (insn.kind === 'call' ? 'sub_' : 'loc_') + a.toString(16);
+        const shown = name ?? (insn.kind === 'call' ? 'sub_' : isTarget ? 'loc_' : 'dat_') + a.toString(16);
         parts.push(<a key={k++} className="d-link" onClick={(e) => { e.stopPropagation(); onFollow(a); }} title={tok}
                       onMouseEnter={(e) => hoverName(shown, e.clientX, e.clientY)} onMouseLeave={hoverEnd}>{shown}</a>);
       } else {

@@ -3114,6 +3114,14 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
     else if (llvm::Value *k = clobberedAfterCall(
                  b, ev, *ci.arch, nc->getCalledFunction() ? nc->getCalledFunction()->getName() : ""))
       r = k;
+    else if (llvm::any_of(ev->users(), [](const llvm::User *u) {
+               return !llvm::isa<llvm::CallBase, llvm::ReturnInst>(u);
+             }))
+      // Partial-register writes like `mov cl, 1` mask and OR into a
+      // clobbered register: unfrozen poison would poison the defined low
+      // bits and collapse downstream phis/branches (and dead-eliminate the
+      // call that produced the condition).
+      r = b.CreateFreeze(llvm::PoisonValue::get(ev->getType()));
     else
       r = llvm::PoisonValue::get(ev->getType());
     if (r->getType() != ev->getType())
@@ -5141,7 +5149,10 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
         r = b.CreateZExt(b.CreateTrunc(state(i), b.getInt64Ty()), ev->getType());
       else if (llvm::Value *k = clobberedAfterCall(b, ev, archI, name))
         r = k;
-      else if (!s && !ev->use_empty())
+      else if ((!s && !ev->use_empty()) ||
+               llvm::any_of(ev->users(), [](const llvm::User *u) {
+                 return !llvm::isa<llvm::CallBase, llvm::ReturnInst>(u);
+               }))
         r = b.CreateFreeze(llvm::PoisonValue::get(ev->getType()));
       else
         r = llvm::PoisonValue::get(ev->getType());
@@ -6100,6 +6111,10 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
                               csig->returnsRax || csig->returnsFP ? csig->retType.spelling : "",
                               firsts, &PrototypeDB::forImage(image),
                               [&image](uint64_t addr, unsigned unit) {
+                                if (unit == 3)
+                                  return argnotes::autoString(image, addr, 1);
+                                if (unit == 4)
+                                  return argnotes::autoString(image, addr, 2);
                                 return argnotes::cString(image, addr, unit);
                               },
                               req.addr);

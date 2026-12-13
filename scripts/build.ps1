@@ -59,8 +59,9 @@ $Compilers = @("-DCMAKE_C_COMPILER=clang-cl", "-DCMAKE_CXX_COMPILER=clang-cl", "
 
 Step "Studio frontend"
 Push-Location "$Root\web"
-if (-not (Test-Path node_modules)) { Run npm ci }
-Run npm run build
+$NpmCli = Join-Path (Split-Path (Get-Command node).Source) "node_modules\npm\bin\npm-cli.js"
+if (-not (Test-Path node_modules)) { Run node $NpmCli ci }
+Run node $NpmCli run build
 Pop-Location
 
 Step "Dependencies (vcpkg)"

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, big, hex, type Xref } from '../api';
-import { navigate, useStore, displayName, shownName } from '../store';
+import { navigate, setState, useStore, displayName, shownName } from '../store';
+import { showPane } from '../App';
 import { VirtualList } from './VirtualList';
 
 export function StringsPane() {
@@ -28,7 +29,7 @@ export function StringsPane() {
         <VirtualList count={rows.length} render={(i, style) => {
           const [a, s, w] = rows[i];
           return (
-            <div key={a} style={style} className="vrow frow" onClick={() => navigate(big(a))} title={s}>
+            <div key={a} style={style} className="vrow frow" onClick={() => { const addr = big(a); navigate(addr); setState({ xrefsFor: addr }); showPane('xrefs'); }} title={s}>
               <span className="faddr">{a.replace(/^0x/, '')}</span>
               <span style={{ color: 'var(--fg-dim)', width: '2ch' }}>{w ? 'W' : ''}</span>
               <span style={{ color: 'var(--str)', overflow: 'hidden', textOverflow: 'ellipsis' }}>{JSON.stringify(s)}</span>

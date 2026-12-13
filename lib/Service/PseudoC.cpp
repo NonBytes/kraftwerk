@@ -1077,7 +1077,7 @@ class Printer {
       }
     }
   }
-  Expr Deref(llvm::Type *t, const llvm::Value *ptr) {
+  Expr Deref(llvm::Type *t, const llvm::Value *ptr, bool lvalue = false) {
     if (auto off = ThisOffset(ptr))
       return {ThisField(*off), kPrimary};
     // Kraftwerk: a slot of this->vftable: this->vftable[i].
@@ -1099,6 +1099,8 @@ class Printer {
           return {"this->vftable[" + std::to_string(off / int64_t(width)) + "]", kPrimary};
     }
     if (auto e = ArrayElement(t, ptr))
+      return {*e, kPrimary};
+    if (auto e = PointerArgElement(t, ptr))
       return {*e, kPrimary};
     // Kraftwerk: a named struct field is an lvalue of its own.
     if (auto f = StructName(ptr); f && IsField(*f))
@@ -1125,8 +1127,175 @@ class Printer {
     if (auto *g = llvm::dyn_cast<llvm::GlobalVariable>(ptr);
         g && g->getValueType() == t && !StructName(g))
       return {GlobalName(g), kPrimary};
+    if (auto e = TableElement(t, ptr, lvalue))
+      return *e;
     const Expr a = Address(ptr);
     return {"*(" + CType(t) + " *)" + Paren(a, kUnary), kUnary};
+  }
+  // Kraftwerk: the terms of a folded address sum (constants added up).
+  void AddrTerms(const llvm::Value *v, std::vector<const llvm::Value *> &terms, int64_t &c) {
+    if (auto *ip = llvm::dyn_cast<llvm::IntToPtrInst>(v); ip && folded.count(ip))
+      return AddrTerms(ip->getOperand(0), terms, c);
+    if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(v); k && k->getBitWidth() <= 64) {
+      c += k->getSExtValue();
+      return;
+    }
+    if (auto *b = llvm::dyn_cast<llvm::BinaryOperator>(v);
+        b && b->getOpcode() == llvm::Instruction::Add && folded.count(b)) {
+      AddrTerms(b->getOperand(0), terms, c);
+      AddrTerms(b->getOperand(1), terms, c);
+      return;
+    }
+    terms.push_back(v);
+  }
+  // A folded term divided by 2^k (x << s, x * m), or nothing; dry: only
+  // whether it can.
+  std::optional<Expr> ScaledTerm(const llvm::Value *v, unsigned k, bool dry) {
+    if (k == 0)
+      return dry ? Expr{} : Value(v);
+    auto *b = llvm::dyn_cast<llvm::BinaryOperator>(v);
+    auto *kc = b && folded.count(b) ? llvm::dyn_cast<llvm::ConstantInt>(b->getOperand(1)) : nullptr;
+    if (!kc || kc->getBitWidth() > 64)
+      return std::nullopt;
+    const uint64_t n = kc->getZExtValue(), W = uint64_t(1) << k;
+    uint64_t factor = 0;
+    if (b->getOpcode() == llvm::Instruction::Shl && n >= k && n < 64)
+      factor = uint64_t(1) << (n - k);
+    else if (b->getOpcode() == llvm::Instruction::Mul && n && n % W == 0)
+      factor = n / W;
+    if (!factor)
+      return std::nullopt;
+    if (dry)
+      return Expr{};
+    if (factor == 1)
+      return Value(b->getOperand(0));
+    return Bin(Value(b->getOperand(0)), "*", {std::to_string(factor), kPrimary}, kMultiplicative);
+  }
+  // p[index] for an access through a parameter inferred as an element
+  // pointer (ptr_args); dry: only whether it is one.
+  std::optional<std::string> PointerArgElement(llvm::Type *t, const llvm::Value *ptr, bool dry = false) {
+    if (ptr_args.empty())
+      return std::nullopt;
+    std::vector<const llvm::Value *> terms;
+    int64_t c = 0;
+    AddrTerms(ptr, terms, c);
+    const llvm::Argument *arg = nullptr;
+    for (const llvm::Value *v : terms)
+      if (auto *a = llvm::dyn_cast<llvm::Argument>(v); a && ptr_args.count(a)) {
+        if (arg)
+          return std::nullopt;
+        arg = a;
+      }
+    if (!arg)
+      return std::nullopt;
+    const uint64_t W = ptr_args[arg];
+    if (DL.getTypeStoreSize(t).getFixedValue() != W || c % int64_t(W))
+      return std::nullopt;
+    const unsigned k = llvm::countr_zero(W);
+    std::string idx;
+    for (const llvm::Value *v : terms) {
+      if (v == arg)
+        continue;
+      auto e = ScaledTerm(v, k, dry);
+      if (!e)
+        return std::nullopt;
+      if (!dry)
+        idx += (idx.empty() ? "" : " + ") + Paren(*e, kAdditive);
+    }
+    if (dry)
+      return std::string();
+    const int64_t ci = c / int64_t(W);
+    if (idx.empty())
+      idx = std::to_string(ci);
+    else if (ci)
+      idx += (ci < 0 ? " - " : " + ") + std::to_string(ci < 0 ? -ci : ci);
+    return names[arg] + "[" + idx + "]";
+  }
+  // Kraftwerk: an element of a table at a constant address, C + idx * size
+  // (idx << k, idx * size, or (y >> s) & mask / (y << s) & mask with the
+  // scale taken out of the shift and the mask): g_C[idx]. A narrower read
+  // whose index strides wider (a byte of a dword table, read at C + 1) is
+  // that part of the element: (uint8_t)(g_C[idx] >> 8).
+  std::optional<Expr> TableElement(llvm::Type *t, const llvm::Value *ptr, bool lvalue) {
+    const uint64_t es = DL.getTypeStoreSize(t).getFixedValue();
+    if (!es || (es & (es - 1)) || !t->isIntegerTy())
+      return std::nullopt;
+    const llvm::Value *x = ptr;
+    if (auto *c = llvm::dyn_cast<llvm::IntToPtrInst>(x))
+      x = c->getOperand(0);
+    auto *add = llvm::dyn_cast<llvm::BinaryOperator>(x);
+    if (!add || add->getOpcode() != llvm::Instruction::Add)
+      return std::nullopt;
+    const llvm::Value *base = add->getOperand(1), *off = add->getOperand(0);
+    if (!llvm::isa<llvm::ConstantInt>(base))
+      std::swap(base, off);
+    auto *bc = llvm::dyn_cast<llvm::ConstantInt>(base);
+    if (!bc || bc->getBitWidth() > 64 || bc->getZExtValue() < 0x10000 || llvm::isa<llvm::Constant>(off))
+      return std::nullopt;
+    if (auto *z = llvm::dyn_cast<llvm::ZExtInst>(off))
+      off = z->getOperand(0);
+    auto constOp = [](const llvm::BinaryOperator *o) -> std::optional<uint64_t> {
+      auto *kc = o ? llvm::dyn_cast<llvm::ConstantInt>(o->getOperand(1)) : nullptr;
+      if (!kc || kc->getBitWidth() > 64)
+        return std::nullopt;
+      return kc->getZExtValue();
+    };
+    auto num = [](uint64_t n) { return Expr{std::to_string(n), kPrimary}; };
+    auto *o = llvm::dyn_cast<llvm::BinaryOperator>(off);
+    // The stride: the access size, or wider for narrow reads when the
+    // index says so.
+    uint64_t S = es;
+    if (!lvalue && es < 8 && o) {
+      uint64_t natural = 0;
+      if (o->getOpcode() == llvm::Instruction::And && constOp(o) && *constOp(o))
+        natural = uint64_t(1) << std::min<unsigned>(3, llvm::countr_zero(*constOp(o)));
+      else if (o->getOpcode() == llvm::Instruction::Shl && constOp(o) && *constOp(o) <= 3)
+        natural = uint64_t(1) << *constOp(o);
+      if (natural > es)
+        S = natural;
+    }
+    const unsigned k = llvm::countr_zero(S);
+    std::optional<Expr> idx;
+    if (k == 0) {
+      idx = Value(off);
+    } else if (o && o->getOpcode() == llvm::Instruction::Shl && constOp(o) == k) {
+      idx = Value(o->getOperand(0));
+    } else if (o && o->getOpcode() == llvm::Instruction::Mul && constOp(o) == S) {
+      idx = Value(o->getOperand(0));
+    } else if (o && o->getOpcode() == llvm::Instruction::And && constOp(o)) {
+      const uint64_t mask = *constOp(o);
+      auto *in = llvm::dyn_cast<llvm::BinaryOperator>(o->getOperand(0));
+      auto s = constOp(in);
+      if (mask & (S - 1) || !s)
+        return std::nullopt;
+      const Expr m{Hex(mask >> k), kPrimary};
+      const unsigned w = in->getType()->getIntegerBitWidth();
+      std::optional<Expr> y;
+      if (in->getOpcode() == llvm::Instruction::LShr && *s + k < w)
+        y = Bin(Value(in->getOperand(0)), ">>", num(*s + k), kShift);
+      else if (in->getOpcode() == llvm::Instruction::Shl && *s == k)
+        y = Value(in->getOperand(0));
+      else if (in->getOpcode() == llvm::Instruction::Shl && *s > k && *s < w)
+        y = Bin(Value(in->getOperand(0)), "<<", num(*s - k), kShift);
+      if (y)
+        idx = Bin(*y, "&", m, kBitAnd);
+    }
+    if (!idx)
+      return std::nullopt;
+    uint64_t addr = bc->getZExtValue(), part = 0;
+    if (S != es) {
+      part = addr & (S - 1);
+      addr -= part;
+      if (part % es)
+        return std::nullopt;
+    }
+    // As the lift names globals (g_<ADDR>), which the Studio links to data.
+    Expr elem{"g_" + llvm::utohexstr(addr, true) + "[" + idx->s + "]", kPrimary};
+    if (S == es)
+      return elem;
+    if (part)
+      elem = Bin(elem, ">>", num(part * 8), kShift);
+    return Expr{"(" + CType(t) + ")" + Paren(elem, kUnary), kUnary};
   }
   static std::string GlobalName(const llvm::GlobalValue *g) {
     std::string n;
@@ -1406,19 +1575,61 @@ class Printer {
         } else if (llvm::isa<llvm::ConstantPointerNull>(a)) {
           text = "NULL";
           uses_null = true;
-        } else if (auto *ce = llvm::dyn_cast<llvm::ConstantExpr>(a);
-                   ce && ce->getOpcode() == llvm::Instruction::IntToPtr && read_string) {
-          // A constant string argument as a literal.
-          if (auto *addr = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0)))
-            if (const llvm::json::Value *t = param->get("type"))
-              if (unsigned unit = kraftwerk::service::argnotes::charPointer(lib, lib->spell(*t)))
-                if (auto str = read_string(addr->getZExtValue(), unit))
-                  text = (unit == 2 ? "L" : "") + CLiteral(*str);
         }
+        if (text.empty())
+          if (const llvm::json::Value *t = param->get("type"))
+            if (unsigned unit = kraftwerk::service::argnotes::charPointer(lib, lib->spell(*t)))
+              if (auto str = StringLiteral(a, unit))
+                text = str->s;
       }
+      if (text.empty())
+        if (auto str = StringLiteral(a))
+          text = str->s;
       s += (k ? ", " : "") + (text.empty() ? Value(a).s : text);
     }
     return {s + ")", kPrimary};
+  }
+  // Kraftwerk: a constant address pointing at a string in read-only data
+  // prints as a C string literal ("..." or L"..."). When forcedUnit is 1 or
+  // 2 (a known char/wchar_t pointer), uses that width directly; otherwise
+  // auto-detects UTF-16LE first, then narrow ASCII.
+  std::optional<Expr> StringLiteral(const llvm::Value *v, unsigned forcedUnit = 0) {
+    if (!read_string || !v)
+      return std::nullopt;
+    if (auto *ce = llvm::dyn_cast<llvm::ConstantExpr>(v);
+        ce && (ce->getOpcode() == llvm::Instruction::IntToPtr ||
+               ce->getOpcode() == llvm::Instruction::PtrToInt))
+      v = ce->getOperand(0);
+    else if (auto *ip = llvm::dyn_cast<llvm::IntToPtrInst>(v))
+      v = ip->getOperand(0);
+    uint64_t addr = 0;
+    if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+      if (ci->getBitWidth() != 32 && ci->getBitWidth() != 64)
+        return std::nullopt;
+      addr = ci->getZExtValue();
+    } else if (auto *gv = llvm::dyn_cast<llvm::GlobalVariable>(v)) {
+      // Auto-named global (&g_<addr>) whose address points to a string.
+      if (!gv->getName().starts_with("g_"))
+        return std::nullopt;
+      if (auto *md = gv->getMetadata("kraftwerk.data_addr"); md && md->getNumOperands() == 1)
+        if (auto *cm = llvm::dyn_cast<llvm::ConstantAsMetadata>(md->getOperand(0)))
+          if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(cm->getValue()))
+            addr = k->getZExtValue();
+    } else {
+      return std::nullopt;
+    }
+    if (addr < 0x100)
+      return std::nullopt;
+    if (forcedUnit == 1 || forcedUnit == 2) {
+      if (auto str = read_string(addr, forcedUnit))
+        return Expr{(forcedUnit == 2 ? "L" : "") + CLiteral(*str), kPrimary};
+      return std::nullopt;
+    }
+    if (auto str = read_string(addr, 4))
+      return Expr{"L" + CLiteral(*str), kPrimary};
+    if (auto str = read_string(addr, 3))
+      return Expr{CLiteral(*str), kPrimary};
+    return std::nullopt;
   }
   std::vector<std::string> alloca_decls; // uint8_t stack[N];
   // Kraftwerk: slots of the own stack as locals. stack_base is the alloca,
@@ -1656,6 +1867,11 @@ class Printer {
   // InferTypes); VarType is the declared type of a printed value.
   std::map<const llvm::Value *, std::string> var_types, name_hints;
   std::map<const llvm::Argument *, std::string> arg_types; // Kraftwerk: from library calls
+  // Kraftwerk: parameters only ever dereferenced at one width: printed
+  // as uintW_t * and indexed (p[i]); the element size.
+  std::map<const llvm::Argument *, uint64_t> ptr_args;
+  void InferPointerArgs();
+  void FoldAddresses();
   std::string inferred_ret; // Kraftwerk: the return values' one type
   std::set<const llvm::Value *> signed_vars, pointer_vars;
   std::map<const void *, std::string> local_types;
@@ -3355,8 +3571,10 @@ Expr Printer::Compute(const llvm::Instruction *i) {
     if (!CType(i->getType()).size()) {
       return Unsupported(i);
     }
-    return {Paren(Value(s->getCondition()), kLogOr) + " ? " + Paren(Value(s->getTrueValue()), kLogOr) +
-                " : " + Paren(Value(s->getFalseValue()), kTernary),
+    const Expr tv = StringLiteral(s->getTrueValue()).value_or(Value(s->getTrueValue()));
+    const Expr fv = StringLiteral(s->getFalseValue()).value_or(Value(s->getFalseValue()));
+    return {Paren(Value(s->getCondition()), kLogOr) + " ? " + Paren(tv, kLogOr) +
+                " : " + Paren(fv, kTernary),
             kTernary};
   }
   if (auto *c = llvm::dyn_cast<llvm::CastInst>(i)) {
@@ -3676,6 +3894,7 @@ void Printer::DecideFolding() {
       folded.insert(&i);
     }
   }
+  FoldAddresses();
   // keep folded expressions readable: a tree of more than 8 operations
   // (casts are free) is cut -- its root gets a local instead
   {
@@ -3683,7 +3902,11 @@ void Printer::DecideFolding() {
     for (auto &bb : F) {
       for (auto &i : bb) {
         int s = llvm::isa<llvm::CastInst>(i) || llvm::isa<llvm::FreezeInst>(i) ? 0 : 1;
+        // Kraftwerk: a load is one operation: its address prints as an
+        // element (g_T[i], p[i]), not as arithmetic.
         for (auto &op : i.operands()) {
+          if (llvm::isa<llvm::LoadInst>(i))
+            break;
           if (auto *oi = llvm::dyn_cast<llvm::Instruction>(op.get()); oi && folded.count(oi)) {
             s += size[oi];
           }
@@ -3737,17 +3960,181 @@ void Printer::DecideFolding() {
             i.hasMetadata(llvm::LLVMContext::MD_invariant_load)) {
           continue;
         }
-        // where it is printed: the first unfolded user up the chain
-        const llvm::Instruction *at = &i;
-        while (folded.count(at)) {
-          at = llvm::cast<llvm::Instruction>(*at->user_begin());
+        // where it is printed: the unfolded users up the chains (folded
+        // addresses can have several), the last of them
+        size_t last = 0;
+        std::vector<const llvm::Instruction *> work{&i};
+        std::set<const llvm::Instruction *> seen;
+        while (!work.empty()) {
+          const llvm::Instruction *at = work.back();
+          work.pop_back();
+          if (!seen.insert(at).second)
+            continue;
+          if (!folded.count(at)) {
+            last = std::max(last, pos[at]);
+            continue;
+          }
+          for (const llvm::User *u : at->users())
+            if (auto *ui = llvm::dyn_cast<llvm::Instruction>(u))
+              work.push_back(ui);
         }
-        if (writes(pos[&i], pos[at])) {
+        if (writes(pos[&i], last)) {
           folded.erase(&i);
           changed = true;
         }
       }
     }
+  }
+}
+
+// Kraftwerk: address arithmetic (add, scaling by a constant, extension,
+// inttoptr) whose every use ends in the address of a load or store prints
+// inside those accesses, also when several share it: key + 0x2c, state + 4
+// get no variable of their own. Elsewhere than in its own block only when
+// it depends on nothing but parameters and constants (a variable could
+// have changed by then).
+void Printer::FoldAddresses() {
+  if (flat)
+    return;
+  auto candidate = [](const llvm::Instruction &i) {
+    if (llvm::isa<llvm::IntToPtrInst>(i) || llvm::isa<llvm::ZExtInst>(i))
+      return true;
+    auto *b = llvm::dyn_cast<llvm::BinaryOperator>(&i);
+    if (!b || !b->getType()->isIntegerTy(64))
+      return false;
+    if (b->getOpcode() == llvm::Instruction::Add)
+      return true;
+    return (b->getOpcode() == llvm::Instruction::Shl || b->getOpcode() == llvm::Instruction::Mul) &&
+           llvm::isa<llvm::ConstantInt>(b->getOperand(1));
+  };
+  std::set<const llvm::Instruction *> addr;
+  for (auto &bb : F)
+    for (auto &i : bb)
+      if (candidate(i) && !i.use_empty())
+        addr.insert(&i);
+  auto access = [](const llvm::User *u, const llvm::Value *v) {
+    if (auto *l = llvm::dyn_cast<llvm::LoadInst>(u))
+      return l->getPointerOperand() == v;
+    if (auto *s = llvm::dyn_cast<llvm::StoreInst>(u))
+      return s->getPointerOperand() == v && s->getValueOperand() != v;
+    return false;
+  };
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (auto it = addr.begin(); it != addr.end();) {
+      bool ok = true;
+      for (const llvm::User *u : (*it)->users()) {
+        auto *ui = llvm::dyn_cast<llvm::Instruction>(u);
+        ok &= ui && (access(ui, *it) || addr.count(ui));
+      }
+      if (ok) {
+        ++it;
+      } else {
+        it = addr.erase(it);
+        changed = true;
+      }
+    }
+  }
+  for (const llvm::Instruction *i : addr) {
+    if (folded.count(i))
+      continue;
+    // its leaves and the accesses it ends in
+    bool plain = true, local = true;
+    std::vector<const llvm::Instruction *> work{i};
+    std::set<const llvm::Instruction *> seen;
+    while (!work.empty()) {
+      const llvm::Instruction *x = work.back();
+      work.pop_back();
+      if (!seen.insert(x).second)
+        continue;
+      for (const llvm::Value *op : x->operands()) {
+        if (auto *oi = llvm::dyn_cast<llvm::Instruction>(op); oi && addr.count(oi))
+          work.push_back(oi);
+        else if (!llvm::isa<llvm::Argument>(op) && !llvm::isa<llvm::Constant>(op))
+          plain = false;
+      }
+    }
+    seen.clear();
+    work = {i};
+    while (!work.empty() && local) {
+      const llvm::Instruction *x = work.back();
+      work.pop_back();
+      if (!seen.insert(x).second)
+        continue;
+      for (const llvm::User *u : x->users()) {
+        auto *ui = llvm::cast<llvm::Instruction>(u);
+        if (addr.count(ui))
+          work.push_back(ui);
+        else
+          local &= ui->getParent() == i->getParent();
+      }
+    }
+    if (plain || local)
+      folded.insert(i);
+  }
+}
+
+// Kraftwerk: a parameter used only as the base of loads and stores of one
+// width W, each at an offset the element index scales to (p + C + i * n *
+// W): the parameter is a uintW_t * and the accesses p[...].
+void Printer::InferPointerArgs() {
+  if (flat)
+    return;
+  for (auto &a : F.args()) {
+    if (!a.getType()->isIntegerTy(64) || a.use_empty() || arg_types.count(&a) ||
+        (a.getArgNo() < param_types.size() && !param_types[a.getArgNo()].empty()))
+      continue;
+    // the stack pointer (stack arguments) is no array
+    if (a.getName() == "rsp" || a.getName() == "esp" || a.getName() == "sp")
+      continue;
+    uint64_t W = 0;
+    bool ok = true;
+    std::vector<const llvm::Value *> work{&a};
+    std::set<const llvm::Value *> seen;
+    std::vector<std::pair<llvm::Type *, const llvm::Value *>> accesses;
+    while (!work.empty() && ok) {
+      const llvm::Value *v = work.back();
+      work.pop_back();
+      if (!seen.insert(v).second)
+        continue;
+      for (const llvm::User *u : v->users()) {
+        auto *ui = llvm::dyn_cast<llvm::Instruction>(u);
+        if (!ui) {
+          ok = false;
+        } else if (auto *l = llvm::dyn_cast<llvm::LoadInst>(ui); l && l->getPointerOperand() == v) {
+          accesses.push_back({l->getType(), v});
+        } else if (auto *s = llvm::dyn_cast<llvm::StoreInst>(ui);
+                   s && s->getPointerOperand() == v && s->getValueOperand() != v) {
+          accesses.push_back({s->getValueOperand()->getType(), v});
+        } else if (folded.count(ui) && (llvm::isa<llvm::IntToPtrInst>(ui) ||
+                                        (llvm::isa<llvm::BinaryOperator>(ui) &&
+                                         llvm::cast<llvm::BinaryOperator>(ui)->getOpcode() == llvm::Instruction::Add))) {
+          work.push_back(ui);
+        } else {
+          ok = false;
+        }
+      }
+    }
+    if (!ok || accesses.empty())
+      continue;
+    for (auto &[t, p] : accesses) {
+      const uint64_t w = t->isIntegerTy() ? DL.getTypeStoreSize(t).getFixedValue() : 0;
+      if (!w || (w & (w - 1)) || w > 8 || (W && w != W)) {
+        ok = false;
+        break;
+      }
+      W = w;
+    }
+    if (!ok)
+      continue;
+    ptr_args[&a] = W;
+    for (auto &[t, p] : accesses)
+      ok &= PointerArgElement(t, p, true).has_value();
+    if (!ok) {
+      ptr_args.erase(&a);
+      continue;
+    }
+    arg_types[&a] = "uint" + std::to_string(W * 8) + "_t *";
   }
 }
 
@@ -3875,6 +4262,7 @@ std::string Printer::Print() {
     }
   }
   InferTypes();
+  InferPointerArgs();
   ApplyDeclaredLocals();
   Coalesce();
   FoldArrayAddresses();
@@ -4040,8 +4428,10 @@ std::string Printer::Print() {
       }
       clash = order.size() != copies.size();
       if (!clash) {
-        for (size_t c : order)
-          out.push_back(names[copies[c].first] + " = " + Value(copies[c].second).s + ";");
+        for (size_t c : order) {
+          const Expr rhs = StringLiteral(copies[c].second).value_or(Value(copies[c].second));
+          out.push_back(names[copies[c].first] + " = " + rhs.s + ";");
+        }
         return out;
       }
     }
@@ -4049,7 +4439,8 @@ std::string Printer::Print() {
     int k = 0;
     for (auto &[phi, v] : copies) {
       const std::string tmp = "phi_" + std::to_string(k++);
-      a += CType(phi->getType()) + " " + tmp + " = " + Value(v).s + "; ";
+      const Expr rhs = StringLiteral(v).value_or(Value(v));
+      a += CType(phi->getType()) + " " + tmp + " = " + rhs.s + "; ";
       b += names[phi] + " = " + tmp + "; ";
     }
     out.push_back(a + b + "}");
@@ -4153,7 +4544,9 @@ std::string Printer::Print() {
         // STARTF_USESHOWWINDOW).
         if (auto named = FieldConstant(s, s->getPointerOperand(), s->getValueOperand()))
           v = {*named, kPrimary};
-        stmt(Deref(s->getValueOperand()->getType(), s->getPointerOperand()).s + " = " + v.s + ";");
+        else if (auto str = StringLiteral(s->getValueOperand()))
+          v = *str;
+        stmt(Deref(s->getValueOperand()->getType(), s->getPointerOperand(), true).s + " = " + v.s + ";");
         continue;
       }
       if (IsFlatJump(&i)) {  // the exit: the registers that changed
@@ -4181,7 +4574,7 @@ std::string Printer::Print() {
       if (auto *rt = llvm::dyn_cast<llvm::ReturnInst>(&i)) {
         if (!flat && rt->getReturnValue()) {
           const llvm::Value *rv = rt->getReturnValue();
-          Expr e = Value(rv);
+          Expr e = StringLiteral(rv).value_or(Value(rv));
           const llvm::Value *src = rv;  // Kraftwerk: a pointer variable as the integer result
           for (auto *c = llvm::dyn_cast<llvm::CastInst>(src); c && folded.count(c);
                c = llvm::dyn_cast<llvm::CastInst>(src))

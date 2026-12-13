@@ -282,6 +282,59 @@ json::Object demangledNames(const json::Object &lift) {
   return out;
 }
 
+std::optional<std::pair<std::string, bool>> stringAtForDisasm(Session &s, uint64_t addr) {
+  if (auto str = s.stringAt(addr, false))
+    return std::make_pair(str->text, str->wide);
+  auto img = s.image();
+  if (!img)
+    return std::nullopt;
+  if (auto w = argnotes::autoString(*img, addr, 2))
+    return std::make_pair(std::move(*w), true);
+  if (auto a = argnotes::autoString(*img, addr, 1))
+    return std::make_pair(std::move(*a), false);
+  return std::nullopt;
+}
+
+// IDA-style string label ("hello world" -> "aHelloWorld", fallback "str_<addr>").
+std::string idaStringLabel(llvm::StringRef text, uint64_t addr) {
+  std::string out = "a";
+  bool cap = true;
+  for (unsigned char c : text) {
+    if (std::isalnum(c)) {
+      out += char(cap ? std::toupper(c) : c);
+      cap = false;
+      if (out.size() >= 24)
+        break;
+    } else {
+      cap = true;
+    }
+  }
+  if (out.size() <= 1)
+    return "str_" + llvm::utohexstr(addr, /*LowerCase=*/true);
+  return out;
+}
+
+std::string quoteDisasmString(llvm::StringRef text, bool wide) {
+  std::string out = wide ? "L\"" : "\"";
+  size_t shown = 0;
+  for (unsigned char c : text) {
+    if (shown >= 60) {
+      out += "...";
+      break;
+    }
+    switch (c) {
+      case '\n': out += "\\n"; break;
+      case '\t': out += "\\t"; break;
+      case '\r': out += "\\r"; break;
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      default: out += char(c); break;
+    }
+    ++shown;
+  }
+  return out + "\"";
+}
+
 json::Value insnJson(Session &s, const Insn &in,
                      const std::map<uint64_t, std::string> &comments,
                      const std::map<uint64_t, std::string> *argNotes = nullptr) {
@@ -301,15 +354,21 @@ json::Value insnJson(Session &s, const Insn &in,
       o["targetName"] = std::move(n);
     }
   }
+  std::optional<std::pair<std::string, bool>> refStr;
   if (in.memRef) {
     o["ref"] = hex(*in.memRef);
     std::string n = s.nameAt(*in.memRef);
     if (!n.empty()) {
       putDemangled(o, "refDemangled", n);
       o["refName"] = std::move(n);
+    } else if ((refStr = stringAtForDisasm(s, *in.memRef))) {
+      o["refName"] = idaStringLabel(refStr->first, *in.memRef);
     }
   }
   std::string label = s.shownNameAt(in.addr);
+  if (label.empty() && in.kind == Insn::Kind::Data && (in.mnemonic == "db" || in.mnemonic == "du"))
+    if (auto ds = stringAtForDisasm(s, in.addr))
+      label = idaStringLabel(ds->first, in.addr);
   if (!label.empty()) {
     putDemangled(o, "labelDemangled", label);
     o["label"] = std::move(label);
@@ -337,6 +396,8 @@ json::Value insnJson(Session &s, const Insn &in,
           s.defaultConvention();
       if (auto p = PrototypeDB::forLibrary(s.typeLibraryName()).function(*imp))
         o["comment"] = p->text();
+    } else if (refStr) {
+      o["comment"] = quoteDisasmString(refStr->first, refStr->second);
     }
   }
   return o;
@@ -674,6 +735,10 @@ std::string recentFile() {
   llvm::SmallString<256> p;
   if (const char *x = getenv("XDG_CONFIG_HOME"))
     p = x;
+#ifdef _WIN32
+  else if (const char *appdata = getenv("APPDATA"))  // Windows has no HOME
+    p = appdata;
+#endif
   else if (const char *home = getenv("HOME"))
     llvm::sys::path::append(p, home, ".config");
   else

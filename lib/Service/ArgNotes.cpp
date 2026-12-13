@@ -104,6 +104,30 @@ std::optional<std::string> argnotes::cString(const BinaryImage &image, uint64_t 
   return std::nullopt;
 }
 
+std::optional<std::string> argnotes::autoString(const BinaryImage &image, uint64_t addr, unsigned unit) {
+  if (addr < 0x100 || (unit != 1 && unit != 2) || image.isExecutable(addr))
+    return std::nullopt;
+  for (const auto &sg : image.segments())
+    if (addr >= sg.addr && addr < sg.addr + sg.bytes.size()) {
+      if (sg.executable || sg.name == ".reloc" || sg.name == ".pdata")
+        return std::nullopt;
+      break;
+    }
+  llvm::ArrayRef<uint8_t> b = image.bytesAt(addr);
+  if (b.size() < 4 * unit)
+    return std::nullopt;
+  std::string out;
+  for (size_t i = 0; i + unit <= b.size() && out.size() < 512; i += unit) {
+    unsigned ch = b[i] | (unit == 2 ? b[i + 1] << 8 : 0);
+    if (ch == 0)
+      return out.size() >= 3 ? std::optional<std::string>(std::move(out)) : std::nullopt;
+    if (ch >= 0x80 || (ch < 0x20 && ch != '\n' && ch != '\t' && ch != '\r'))
+      return std::nullopt;
+    out += char(ch);
+  }
+  return std::nullopt;
+}
+
 namespace {
 
 using argnotes::family;
