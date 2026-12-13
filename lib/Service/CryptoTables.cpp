@@ -222,6 +222,101 @@ struct TableDB {
       addU64Table("sha512_k", k);
     }
 
+    // 4c. SHA-256 IV (first 8 primes' square-root fractional 32 bits) and
+    //     SHA-512 IV (first 8 primes' square-root fractional 64 bits).
+    {
+      std::vector<uint32_t> iv256;
+      std::vector<uint64_t> iv512;
+      iv256.reserve(8);
+      iv512.reserve(8);
+      for (unsigned n = 2; iv256.size() < 8; ++n) {
+        bool prime = true;
+        for (unsigned d = 2; d * d <= n; ++d)
+          if (n % d == 0) {
+            prime = false;
+            break;
+          }
+        if (!prime)
+          continue;
+        double s = std::sqrt(double(n));
+        iv256.push_back(uint32_t(std::floor((s - std::floor(s)) * 4294967296.0)));
+        llvm::APInt target(256, n);
+        target <<= 128;
+        llvm::APInt lo(256, 0), hi(256, 1);
+        hi <<= 68;
+        while (lo + 1 != hi) {
+          llvm::APInt mid = (lo + hi).lshr(1);
+          if ((mid * mid).ule(target))
+            lo = mid;
+          else
+            hi = mid;
+        }
+        iv512.push_back(lo.trunc(64).getZExtValue());
+      }
+      addU32Table("sha256_iv", iv256);
+      addU64Table("sha512_iv", iv512);
+    }
+
+    // 4d. MD5 / SHA-1 standard initial vectors.
+    {
+      addU32Table("md5_iv", {0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u});
+      addU32Table("sha1_iv", {0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u, 0xc3d2e1f0u});
+    }
+
+    // 4e. Blowfish P-array (18 x uint32_t: hex fractional digits of pi,
+    //     computed via the BBP spigot formula).
+    {
+      auto modPow = [](uint64_t base, uint64_t exp, uint64_t mod) -> uint64_t {
+        uint64_t res = 1;
+        base %= mod;
+        while (exp > 0) {
+          if (exp & 1)
+            res = (res * base) % mod;
+          base = (base * base) % mod;
+          exp >>= 1;
+        }
+        return res;
+      };
+      auto bbpSum = [&](int d, int j) -> double {
+        double s = 0.0;
+        for (int k = 0; k <= d; ++k) {
+          int r = 8 * k + j;
+          s += double(modPow(16, uint64_t(d - k), uint64_t(r))) / double(r);
+          s -= std::floor(s);
+        }
+        double p = 1.0 / 16.0;
+        for (int k = d + 1; k < d + 16; ++k, p /= 16.0) {
+          double t = p / double(8 * k + j);
+          if (t < 1e-17)
+            break;
+          s += t;
+        }
+        return s - std::floor(s);
+      };
+      auto piHexDigit = [&](int d) -> uint8_t {
+        double x = 4.0 * bbpSum(d, 1) - 2.0 * bbpSum(d, 4) - bbpSum(d, 5) - bbpSum(d, 6);
+        x -= std::floor(x);
+        return uint8_t(int(x * 16.0) & 0xf);
+      };
+      std::vector<uint32_t> pArr;
+      pArr.reserve(18);
+      for (int i = 0; i < 18; ++i) {
+        uint32_t w = 0;
+        for (int h = 0; h < 8; ++h)
+          w = (w << 4) | piHexDigit(i * 8 + h);
+        pArr.push_back(w);
+      }
+      addU32Table("blowfish_p", pArr);
+    }
+
+    // 4f. ChaCha20 / Salsa20 sigma and tau constants.
+    {
+      const char *sigma = "expand 32-byte k";
+      const char *tau = "expand 16-byte k";
+      add("chacha20_sigma", std::vector<uint8_t>(sigma, sigma + 16));
+      add("chacha20_tau", std::vector<uint8_t>(tau, tau + 16));
+    }
+
     // 5. MD5 sine table (64 x uint32_t).
     {
       std::vector<uint32_t> k;
@@ -277,7 +372,7 @@ std::map<uint64_t, std::string> scanCryptoTables(const BinaryImage &image) {
   std::map<std::string, unsigned> counts;
   const TableDB &tdb = db();
   for (const auto &seg : image.segments()) {
-    if (seg.executable || seg.name == ".reloc" || seg.name == ".pdata" || seg.bytes.size() < 40)
+    if (seg.executable || seg.name == ".reloc" || seg.name == ".pdata" || seg.bytes.size() < 16)
       continue;
     const uint8_t *p = seg.bytes.data();
     const size_t n = seg.bytes.size();

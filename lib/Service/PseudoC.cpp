@@ -1849,9 +1849,10 @@ class Printer {
     std::string name;
   };
   struct InlineStrcpy {
+    enum Kind { Strcpy, Wcscpy, MemsetZero, MemcpyConst } kind = Strcpy;
     const llvm::Value *dst = nullptr;
-    std::string text;
-    bool wide = false;
+    std::string text;   // string literal (Strcpy/Wcscpy) or source symbol (MemcpyConst)
+    uint64_t size = 0;  // byte count (MemsetZero/MemcpyConst)
   };
   std::set<const llvm::Instruction *> hidden_insts;
   std::map<const llvm::ReturnInst *, const llvm::Value *> ret_override;
@@ -2119,20 +2120,55 @@ class Printer {
             }
             if (total >= 4) {
               if (auto ws = read_string(*src0, 4); ws && (ws->size() + 1) * 2 == total) {
-                inline_strcpys[s0] = {s0->getPointerOperand(), *ws, true};
+                inline_strcpys[s0] = {InlineStrcpy::Wcscpy, s0->getPointerOperand(), *ws, total};
                 for (size_t j = k + 1; j < end; ++j)
                   hidden_insts.insert(stores[j]);
                 k = end - 1;
                 continue;
               }
               if (auto ns = read_string(*src0, 3); ns && ns->size() + 1 == total) {
-                inline_strcpys[s0] = {s0->getPointerOperand(), *ns, false};
+                inline_strcpys[s0] = {InlineStrcpy::Strcpy, s0->getPointerOperand(), *ns, total};
+                for (size_t j = k + 1; j < end; ++j)
+                  hidden_insts.insert(stores[j]);
+                k = end - 1;
+                continue;
+              }
+              if (end > k + 1 && total >= 16) {
+                std::string sname = name_of ? name_of(*src0) : std::string();
+                if (sname.empty())
+                  sname = "g_" + llvm::utohexstr(*src0, true);
+                inline_strcpys[s0] = {InlineStrcpy::MemcpyConst, s0->getPointerOperand(), "&" + sname, total};
                 for (size_t j = k + 1; j < end; ++j)
                   hidden_insts.insert(stores[j]);
                 k = end - 1;
                 continue;
               }
             }
+          }
+        }
+        // Case B0: 2+ consecutive stores of zero (i32/i64/i128/vector zero)
+        // totaling >= 16 bytes -> memset(dst, 0, total).
+        auto isZeroConst = [](const llvm::Value *v) {
+          if (auto *c = llvm::dyn_cast<llvm::Constant>(v))
+            return c->isNullValue();
+          return false;
+        };
+        if (isZeroConst(s0->getValueOperand())) {
+          uint64_t total = DL.getTypeStoreSize(s0->getValueOperand()->getType()).getFixedValue();
+          size_t end = k + 1;
+          while (end < stores.size() && stores[end] && isZeroConst(stores[end]->getValueOperand())) {
+            auto [b, o] = dstBaseOff(stores[end]->getPointerOperand());
+            if (b != base0 || o != off0 + int64_t(total))
+              break;
+            total += DL.getTypeStoreSize(stores[end]->getValueOperand()->getType()).getFixedValue();
+            ++end;
+          }
+          if (end > k + 1 && total >= 16) {
+            inline_strcpys[s0] = {InlineStrcpy::MemsetZero, s0->getPointerOperand(), "", total};
+            for (size_t j = k + 1; j < end; ++j)
+              hidden_insts.insert(stores[j]);
+            k = end - 1;
+            continue;
           }
         }
         // Case B: consecutive stores of ConstantInt whose little-endian bytes
@@ -2168,7 +2204,7 @@ class Printer {
             }
             if (printable && (end > k + 1 || bytes.size() >= 5)) {
               std::string text(bytes.begin(), bytes.end() - 1);
-              inline_strcpys[s0] = {s0->getPointerOperand(), std::move(text), false};
+              inline_strcpys[s0] = {InlineStrcpy::Strcpy, s0->getPointerOperand(), std::move(text), bytes.size()};
               for (size_t j = k + 1; j < end; ++j)
                 hidden_insts.insert(stores[j]);
               k = end - 1;
@@ -4941,9 +4977,19 @@ std::string Printer::Print() {
           continue;
         }
         if (auto it = inline_strcpys.find(s); it != inline_strcpys.end()) {
-          c_headers.insert(it->second.wide ? "wchar.h" : "string.h");
-          stmt(std::string(it->second.wide ? "wcscpy(" : "strcpy(") + Value(it->second.dst).s + ", " +
-               (it->second.wide ? "L" : "") + CLiteral(it->second.text) + ");");
+          const InlineStrcpy &op = it->second;
+          if (op.kind == InlineStrcpy::MemsetZero) {
+            c_headers.insert("string.h");
+            stmt("memset(" + Value(op.dst).s + ", 0, " + Hex(op.size) + ");");
+          } else if (op.kind == InlineStrcpy::MemcpyConst) {
+            c_headers.insert("string.h");
+            stmt("memcpy(" + Value(op.dst).s + ", " + op.text + ", " + Hex(op.size) + ");");
+          } else {
+            const bool wide = op.kind == InlineStrcpy::Wcscpy;
+            c_headers.insert(wide ? "wchar.h" : "string.h");
+            stmt(std::string(wide ? "wcscpy(" : "strcpy(") + Value(op.dst).s + ", " +
+                 (wide ? "L" : "") + CLiteral(op.text) + ");");
+          }
           continue;
         }
         Expr v = Value(s->getValueOperand());

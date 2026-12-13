@@ -30,8 +30,12 @@
 # FIND-DAG: aes_te1
 # FIND-DAG: sha256_k
 # FIND-DAG: sha512_k
+# FIND-DAG: sha256_iv
 # FIND-DAG: crc32_table
-# FIND: ; 6 crypto tables
+# FIND-DAG: chacha20_sigma
+# FIND: ; 8 crypto tables
+# FIND: ; crypto functions (by table xrefs):
+# FIND-DAG: use_aes_round  [aes_te0, aes_te1]
 # FIND: ; detected crypto libraries:
 # FIND: OpenSSL  structs=[BIGNUM, AES_KEY, SHA256_CTX, MD5_CTX]
 # FIND: mbedTLS  structs=[mbedtls_mpi, mbedtls_aes_context, mbedtls_sha256_context]

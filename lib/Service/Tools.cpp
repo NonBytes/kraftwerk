@@ -703,14 +703,34 @@ std::vector<Tool> makeTools() {
                  std::string out;
                  llvm::raw_string_ostream os(out);
                  unsigned n = 0;
-                 for (auto &[addr, name] : scanCryptoTables(*ctx.session.image())) {
+                 auto tables = scanCryptoTables(*ctx.session.image());
+                 std::map<uint64_t, std::set<std::string>> fnTables;
+                 for (auto &[addr, name] : tables) {
                    if (!filter.empty() &&
                        llvm::StringRef(name).lower().find(filter) == std::string::npos)
                      continue;
                    os << hex(addr) << "  " << name << "\n";
                    ++n;
+                   for (const Xref &x : ctx.session.xrefsTo(addr))
+                     if (x.function)
+                       fnTables[x.function].insert(name);
                  }
                  os << "; " << n << " crypto tables\n";
+                 if (!fnTables.empty()) {
+                   os << "\n; crypto functions (by table xrefs):\n";
+                   for (auto &[fn, tnames] : fnTables) {
+                     std::string fname = ctx.session.shownNameAt(fn);
+                     if (fname.empty())
+                       fname = "sub_" + llvm::utohexstr(fn, true);
+                     os << hex(fn) << "  " << fname << "  [";
+                     bool first = true;
+                     for (const std::string &tn : tnames) {
+                       os << (first ? "" : ", ") << tn;
+                       first = false;
+                     }
+                     os << "]\n";
+                   }
+                 }
                  auto libs = detectCryptoLibraries(*ctx.session.image());
                  if (!libs.empty()) {
                    os << "\n; detected crypto libraries:\n";

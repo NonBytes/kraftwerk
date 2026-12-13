@@ -60,6 +60,7 @@ def cbrt_frac64(p):
     return lo & ((1 << 64) - 1)
 
 sha512_k = [cbrt_frac64(p) for p in primes[:80]]
+sha256_iv = [int(math.floor((math.sqrt(p) - math.floor(math.sqrt(p))) * 4294967296.0)) for p in primes[:8]]
 
 crc32 = []
 for i in range(256):
@@ -78,13 +79,14 @@ def fmt_u64(name, arr):
     return f"static const uint64_t {name}[{len(arr)}] = {{\n  " + ", ".join(f"0x{x:016x}ull" for x in arr) + "\n};\n"
 
 out = """#include <stdint.h>
-""" + fmt_u8("t_sbox", sbox) + fmt_u32("t_te0", te0) + fmt_u32("t_te1", te1) + fmt_u32("t_sha", sha256_k) + fmt_u64("t_sha512", sha512_k) + fmt_u32("t_crc", crc32) + """
+""" + fmt_u8("t_sbox", sbox) + fmt_u32("t_te0", te0) + fmt_u32("t_te1", te1) + fmt_u32("t_sha", sha256_k) + fmt_u64("t_sha512", sha512_k) + fmt_u32("t_sha_iv", sha256_iv) + fmt_u32("t_crc", crc32) + """
+static const char t_chacha[16] = "expand 32-byte k";
 uint8_t use_sbox(uint32_t x) { return t_sbox[x & 0xff]; }
 uint32_t use_aes_round(uint32_t w0, uint32_t w1) { return t_te0[w0 & 0xff] ^ t_te1[(w1 >> 8) & 0xff]; }
 uint8_t use_aes_last(uint32_t w0) { return ((const uint8_t *)t_te0)[((w0 << 2) & 0x3fc) + 1]; }
-uint32_t use_sha256(uint32_t i) { return t_sha[i & 0x3f]; }
+uint32_t use_sha256(uint32_t i) { return t_sha[i & 0x3f] ^ t_sha_iv[i & 7]; }
 uint64_t use_sha512(uint32_t i) { return t_sha512[i & 0x3f]; }
-uint32_t use_crc32(uint32_t i) { return t_crc[i & 0xff]; }
+uint32_t use_crc32(uint32_t i) { return t_crc[i & 0xff] ^ (uint8_t)t_chacha[i & 15]; }
 
 static const char openssl_anchor[] = "crypto/bn/bn_lib.c";
 static const char mbedtls_anchor[] = "mbedtls_mpi_exp_mod";

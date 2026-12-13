@@ -4916,8 +4916,9 @@ void addRoutes(httplib::Server &svr) {
               // Crypto tables referenced in the pseudo C: clickable data links.
               llvm::StringRef tCheck = *text;
               if (tCheck.contains("aes_") || tCheck.contains("sha256_") ||
-                  tCheck.contains("sha512_") || tCheck.contains("md5_") ||
-                  tCheck.contains("crc32")) {
+                  tCheck.contains("sha512_") || tCheck.contains("sha1_") ||
+                  tCheck.contains("md5_") || tCheck.contains("blowfish_") ||
+                  tCheck.contains("chacha20_") || tCheck.contains("crc32")) {
                 for (auto &[a, cn] : service::scanCryptoTables(*img))
                   byIdent.emplace(cn, a);
               }
