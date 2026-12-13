@@ -10,6 +10,7 @@
 #include <set>
 #include "kraftwerk/Service/ArgNotes.h"
 #include "kraftwerk/Service/CryptoTables.h"
+#include "kraftwerk/Service/Guids.h"
 #include "kraftwerk/Service/Prototypes.h"
 #include "kraftwerk/Service/TypeLibrary.h"
 
@@ -685,6 +686,39 @@ std::vector<Tool> makeTools() {
                    }
                  }
                  os << "; " << n << " imports\n";
+                 return out;
+               }});
+
+  t.push_back({"find_guids",
+               "Scan the binary for Windows/RFC-4122 GUIDs (both 16-byte binary "
+               "GUID structs referenced by code and textual GUID strings), "
+               "resolving well-known Windows COM/Shell/DirectX/WMI GUID names "
+               "and listing their cross-references.",
+               schema({{"filter", prop("string", "substring of GUID, label, or known name")}}),
+               [](ToolContext &ctx, const json::Object &a) {
+                 std::string filter = llvm::StringRef(argStr(a, "filter")).lower();
+                 std::string out;
+                 llvm::raw_string_ostream os(out);
+                 unsigned count = 0;
+                 for (const auto &g : service::detectGuids(ctx.session)) {
+                   if (!filter.empty()) {
+                     std::string hay = llvm::StringRef(g.guid + " " + g.label + " " + g.knownName).lower();
+                     if (hay.find(filter) == std::string::npos)
+                       continue;
+                   }
+                   os << g.label << ": " << g.guid << "  @ " << hex(g.addr)
+                      << " (" << g.kind << ", " << g.xrefs.size() << " xrefs)\n";
+                   for (const auto &x : g.xrefs) {
+                     os << "  xref " << hex(x.from) << " (" << x.kind << ")";
+                     if (x.funcAddr)
+                       os << " in " << (x.funcName.empty() ? hex(x.funcAddr) : x.funcName)
+                          << " (" << hex(x.funcAddr) << ")";
+                     os << "\n";
+                   }
+                   ++count;
+                 }
+                 if (count == 0)
+                   return std::string("No Windows GUIDs found.\n");
                  return out;
                }});
 

@@ -207,9 +207,12 @@ void runClrDeobfuscation(MLIRContext &ctx, ModuleOp mod, const Assembly &asmRef,
   }
 
   // Pass 2: String & constant decryption via sandboxed ClrInterpreter
-  ClrInterpreter interp(ctx, asmRef, /*maxSteps=*/20000);
+  // Cap total evaluation budget across the method so huge methods stay instant.
+  ClrInterpreter interp(ctx, asmRef, /*maxSteps=*/10000);
   SmallVector<clrir::CallOp> candidateCalls;
   mod.walk([&](clrir::CallOp callOp) {
+    if (candidateCalls.size() >= 32)
+      return;
     if (callOp.getNumResults() != 1)
       return;
     if (tokenTable(callOp.getToken()) != TableId::MethodDef)
@@ -224,7 +227,10 @@ void runClrDeobfuscation(MLIRContext &ctx, ModuleOp mod, const Assembly &asmRef,
     candidateCalls.push_back(callOp);
   });
 
+  unsigned totalInterpSteps = 0;
   for (clrir::CallOp callOp : candidateCalls) {
+    if (totalInterpSteps >= 25000)
+      break;
     std::vector<ClrVal> constArgs;
     bool allConst = true;
     for (Value a : callOp.getArgs()) {
@@ -255,6 +261,7 @@ void runClrDeobfuscation(MLIRContext &ctx, ModuleOp mod, const Assembly &asmRef,
       continue;
 
     ExecResult er = interp.runMethod(mRid, constArgs);
+    totalInterpSteps += er.steps;
     if (!er.ok || !er.exception.empty())
       continue;
 
@@ -277,8 +284,14 @@ void runClrDeobfuscation(MLIRContext &ctx, ModuleOp mod, const Assembly &asmRef,
   }
 
   // Pass 3: Canonicalize + CSE + constant control-flow folding
+  bool hasEh = false;
+  for (auto fn : mod.getOps<func::FuncOp>()) {
+    if (fn->hasAttr("clr.eh"))
+      hasEh = true;
+  }
   PassManager pm(&ctx);
-  pm.addPass(createCanonicalizerPass());
+  if (!hasEh)
+    pm.addPass(createCanonicalizerPass());
   pm.addPass(createCSEPass());
   (void)pm.run(mod);
   stats.unflattenedSwitches += foldConstantControlFlow(mod);

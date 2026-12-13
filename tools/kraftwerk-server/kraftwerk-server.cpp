@@ -57,6 +57,7 @@
 #include "llvm/Demangle/Demangle.h"
 #include "kraftwerk/Service/ArgNotes.h"
 #include "kraftwerk/Service/CryptoTables.h"
+#include "kraftwerk/Service/Guids.h"
 #include "kraftwerk/Service/Prototypes.h"
 #include "kraftwerk/Service/TypeLibrary.h"
 #include "kraftwerk/Service/PseudoC.h"
@@ -4373,6 +4374,35 @@ void addRoutes(httplib::Server &svr) {
       if (arr.size() >= 200000)
         break;
       arr.push_back(json::Array{hex(str.addr), utf8Prefix(str.text, 300), str.wide});
+    }
+    sendJson(res, std::move(arr));
+  });
+
+  svr.Get("/api/guids", [](const httplib::Request &req, httplib::Response &res) {
+    NEED_SESSION(s);
+    std::string filter = llvm::StringRef(req.get_param_value("filter")).lower();
+    json::Array arr;
+    for (const auto &g : service::detectGuids(*s)) {
+      if (!filter.empty()) {
+        std::string hay = llvm::StringRef(g.guid + " " + g.label + " " + g.knownName + " " + hex(g.addr)).lower();
+        if (hay.find(filter) == std::string::npos)
+          continue;
+      }
+      json::Array xarr;
+      for (const auto &x : g.xrefs) {
+        xarr.push_back(json::Object{
+            {"from", hex(x.from)},
+            {"funcAddr", x.funcAddr ? json::Value(hex(x.funcAddr)) : json::Value(nullptr)},
+            {"funcName", u8(x.funcName)},
+            {"kind", x.kind}});
+      }
+      arr.push_back(json::Object{
+          {"addr", hex(g.addr)},
+          {"guid", g.guid},
+          {"label", g.label},
+          {"knownName", g.knownName},
+          {"kind", g.kind},
+          {"xrefs", std::move(xarr)}});
     }
     sendJson(res, std::move(arr));
   });

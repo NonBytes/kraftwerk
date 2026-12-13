@@ -42,6 +42,7 @@ add_mlir_library(KraftwerkService
   Analysis.cpp
   ArgNotes.cpp
   CryptoTables.cpp
+  Guids.cpp
   DexSession.cpp
   DexTools.cpp
   JsSession.cpp

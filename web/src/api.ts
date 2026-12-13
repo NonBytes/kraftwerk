@@ -376,6 +376,15 @@ export const api = {
   rtti: () => req<RttiClass[]>('GET', '/api/rtti'),
   strings: (filter: string) =>
     req<[Hex, string, boolean][]>('GET', `/api/strings?filter=${encodeURIComponent(filter)}`),
+  guids: (filter: string) =>
+    req<{
+      addr: Hex;
+      guid: string;
+      label: string;
+      knownName: string;
+      kind: 'binary' | 'string';
+      xrefs: { from: Hex; funcAddr: Hex | null; funcName: string; kind: string }[];
+    }[]>('GET', `/api/guids?filter=${encodeURIComponent(filter)}`),
   crypto: (filter: string) =>
     req<[Hex, string][]>('GET', `/api/crypto?filter=${encodeURIComponent(filter)}`),
   cryptoLibraries: () =>

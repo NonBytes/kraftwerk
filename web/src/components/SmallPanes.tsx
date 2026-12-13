@@ -44,6 +44,86 @@ export function StringsPane() {
   );
 }
 
+export function GuidsPane() {
+  const session = useStore((s) => s.session);
+  const [filter, setFilter] = useState('');
+  const [rows, setRows] = useState<{
+    addr: string;
+    guid: string;
+    label: string;
+    knownName: string;
+    kind: 'binary' | 'string';
+    xrefs: { from: string; funcAddr: string | null; funcName: string; kind: string }[];
+  }[]>([]);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (!session) { setRows([]); setSelected(null); return; }
+    setLoading(true);
+    const t = setTimeout(() => {
+      api.guids(filter).then(setRows).catch(() => setRows([])).finally(() => setLoading(false));
+    }, 150);
+    return () => clearTimeout(t);
+  }, [filter, session]);
+
+  const activeGuid = rows.find((r) => r.addr === selected) ?? null;
+
+  return (
+    <div className="pane">
+      <div className="pane-header">
+        <input type="text" placeholder="Filter GUIDs (value, label, address)…" value={filter} onChange={(e) => setFilter(e.target.value)} />
+        {loading && <div className="spinner" />}
+      </div>
+      <div className="pane-body mono">
+        <VirtualList count={rows.length} render={(i, style) => {
+          const g = rows[i];
+          const isSel = g.addr === selected;
+          return (
+            <div key={g.addr} style={style}
+                 className={'vrow frow link' + (isSel ? ' cursor' : '')}
+                 onClick={() => {
+                   setSelected(g.addr);
+                   const addr = big(g.addr);
+                   navigate(addr);
+                   setState({ xrefsFor: addr });
+                   showPane('xrefs');
+                 }}
+                 title={`${g.label}: ${g.guid} @ ${g.addr} (${g.kind}, ${g.xrefs.length} xrefs)`}>
+              <span className="faddr" style={{ width: 68 }}>{g.label}</span>
+              <span className="fname" style={{ color: 'var(--str)' }}>{g.guid}</span>
+              <span style={{ color: 'var(--fg-dim)', fontSize: 11, marginLeft: 'auto', paddingRight: 6 }}>
+                {g.xrefs.length}x
+              </span>
+            </div>
+          );
+        }} />
+      </div>
+      {activeGuid && activeGuid.xrefs.length > 0 && (
+        <div style={{ borderTop: '1px solid var(--border)', maxHeight: 150, overflowY: 'auto' }} className="mono">
+          <div style={{ padding: '3px 8px', fontSize: 11, color: 'var(--fg-dim)' }}>
+            {activeGuid.label} xrefs ({activeGuid.xrefs.length})
+          </div>
+          {activeGuid.xrefs.map((x, idx) => (
+            <div key={`${x.from}-${idx}`} className="vrow frow link" style={{ position: 'static' }}
+                 onClick={() => goTo(big(x.from))}
+                 title={`${x.from} in ${x.funcName || x.funcAddr || 'data'}`}>
+              <span className="faddr">{x.from.replace(/^0x/, '')}</span>
+              <span className="fname">{x.funcName ? shownName(x.funcName) : (x.funcAddr ?? 'data')}</span>
+              <span style={{ color: 'var(--fg-dim)', fontSize: 11, marginLeft: 'auto', paddingRight: 6 }}>
+                {x.kind}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="pane-header" style={{ borderTop: '1px solid var(--border)', borderBottom: 'none', color: 'var(--fg-dim)', fontSize: 12 }}>
+        {rows.length} GUIDs
+      </div>
+    </div>
+  );
+}
+
 export function CryptoPane() {
   const session = useStore((s) => s.session);
   const [filter, setFilter] = useState('');

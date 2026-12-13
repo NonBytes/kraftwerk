@@ -1582,6 +1582,16 @@ std::vector<Xref> Session::xrefsTo(uint64_t addr) {
   return it == xrefs.end() ? std::vector<Xref>{} : it->second;
 }
 
+std::vector<std::pair<uint64_t, std::vector<Xref>>> Session::dataXrefTargets() {
+  std::lock_guard<std::mutex> g(indexMu);
+  buildXrefs();
+  std::vector<std::pair<uint64_t, std::vector<Xref>>> out;
+  out.reserve(xrefs.size());
+  for (const auto &[addr, vec] : xrefs)
+    out.emplace_back(addr, vec);
+  return out;
+}
+
 std::vector<StringRefInfo> Session::strings() {
   std::lock_guard<std::mutex> g(indexMu);
   buildStrings();

@@ -1,0 +1,11 @@
+// RUN: %clang --target=x86_64-linux-gnu -O1 -shared -fPIC -nostdlib -fuse-ld=lld %S/../Inputs/guids.c -o %t.so
+// RUN: %kraftwerk_server %t.so --tool=find_guids | FileCheck %s
+
+// CHECK-DAG: GUID{{[0-9]+}}: 95fd18d2-74dd-4d7c-aa1b-0b51827665d6 {{.*}} (binary, {{[1-9][0-9]*}} xrefs)
+// CHECK-DAG: xref {{0x[0-9a-f]+}} (data) in use_guid0
+// CHECK-DAG: GUID{{[0-9]+}}: 026b010c-06c3-4cdd-bbcb-43f229db1cff {{.*}} (binary, {{[1-9][0-9]*}} xrefs)
+// CHECK-DAG: xref {{0x[0-9a-f]+}} (data) in use_guid1
+// CHECK-DAG: IID_IUnknown: 00000000-0000-0000-c000-000000000046 {{.*}} (binary, {{[1-9][0-9]*}} xrefs)
+// CHECK-DAG: xref {{0x[0-9a-f]+}} (data) in use_iunknown
+// CHECK-DAG: FOLDERID_Downloads: 374de290-123f-4565-9164-39c4925e467b {{.*}} (string, {{[1-9][0-9]*}} xrefs)
+// CHECK-DAG: xref {{0x[0-9a-f]+}} (data) in use_guid_str

@@ -612,7 +612,8 @@ struct CSharpPrinter {
     for (size_t bi = 0; bi < bodyBlocks.size(); ++bi) {
       Block *blk = bodyBlocks[bi];
       Block *nextFall = (bi + 1 < bodyBlocks.size()) ? bodyBlocks[bi + 1] : nullptr;
-      Operation *term = blk->getTerminator();
+      Operation *term = blk->empty() ? nullptr : blk->getTerminator();
+      if (!term) continue;
       if (auto br = dyn_cast<cf::BranchOp>(term)) {
         if (br.getDest() != nextFall)
           jumpCount[br.getDest()]++;
@@ -641,7 +642,8 @@ struct CSharpPrinter {
 
       emitBlockOps(blk);
 
-      Operation *term = blk->getTerminator();
+      Operation *term = blk->empty() ? nullptr : blk->getTerminator();
+      if (!term) continue;
       if (auto ret = dyn_cast<func::ReturnOp>(term)) {
         emitIndent();
         if (ret.getNumOperands() > 0)

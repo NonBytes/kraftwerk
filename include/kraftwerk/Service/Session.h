@@ -391,6 +391,8 @@ public:
   /// The known function containing `addr` (by extent), if any.
   std::optional<uint64_t> functionContaining(uint64_t addr);
   std::vector<Xref> xrefsTo(uint64_t addr);
+  /// All indexed xref target addresses and their xrefs.
+  std::vector<std::pair<uint64_t, std::vector<Xref>>> dataXrefTargets();
   std::vector<StringRefInfo> strings(); // printable runs of >= 5 chars
   /// The string starting at `addr`, if one was detected there.
   /// The detected string at `addr`. With `wait` false it does not build
