@@ -85,6 +85,10 @@ uint8_t use_aes_last(uint32_t w0) { return ((const uint8_t *)t_te0)[((w0 << 2) &
 uint32_t use_sha256(uint32_t i) { return t_sha[i & 0x3f]; }
 uint64_t use_sha512(uint32_t i) { return t_sha512[i & 0x3f]; }
 uint32_t use_crc32(uint32_t i) { return t_crc[i & 0xff]; }
+
+static const char openssl_anchor[] = "crypto/bn/bn_lib.c";
+static const char mbedtls_anchor[] = "mbedtls_mpi_exp_mod";
+const char *get_anchors(int which) { return which ? openssl_anchor : mbedtls_anchor; }
 """
 
 with open(sys.argv[1], "w") as f:

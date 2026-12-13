@@ -689,12 +689,17 @@ std::vector<Tool> makeTools() {
                }});
 
   t.push_back({"find_crypto",
-               "Scan the binary for standard cryptographic S-boxes and lookup "
-               "tables (AES S-box/T-tables/Rcon, SHA-256/SHA-512 K, MD5 K, "
-               "CRC32/CRC32C).",
-               schema({{"filter", prop("string", "substring of the table name")}}),
+               "Scan the binary for standard cryptographic S-boxes/lookup "
+               "tables (AES, SHA-256/SHA-512, MD5, CRC32) and crypto libraries "
+               "(OpenSSL, mbedTLS, LibTomMath, wolfSSL, Crypto++). With "
+               "apply_types=true, loads detected library struct definitions "
+               "(BIGNUM, AES_KEY, SHA256_CTX, mbedtls_mpi, mp_int, ...) into "
+               "user types so apply_type can use them.",
+               schema({{"filter", prop("string", "substring of the table name")},
+                       {"apply_types", prop("boolean", "load detected crypto library structs into user types")}}),
                [](ToolContext &ctx, const json::Object &a) {
                  std::string filter = llvm::StringRef(argStr(a, "filter")).lower();
+                 bool applyTypes = a.getBoolean("apply_types").value_or(false);
                  std::string out;
                  llvm::raw_string_ostream os(out);
                  unsigned n = 0;
@@ -706,6 +711,35 @@ std::vector<Tool> makeTools() {
                    ++n;
                  }
                  os << "; " << n << " crypto tables\n";
+                 auto libs = detectCryptoLibraries(*ctx.session.image());
+                 if (!libs.empty()) {
+                   os << "\n; detected crypto libraries:\n";
+                   std::string toAdd;
+                   std::string cur = ctx.session.userTypes();
+                   for (const CryptoLibraryHit &hit : libs) {
+                     os << hit.library << "  structs=[";
+                     for (size_t i = 0; i < hit.structs.size(); ++i)
+                       os << (i ? ", " : "") << hit.structs[i];
+                     os << "]  evidence=[";
+                     for (size_t i = 0; i < hit.evidence.size(); ++i)
+                       os << (i ? ", " : "") << hit.evidence[i];
+                     os << "]\n";
+                     if (applyTypes && !hit.structs.empty() &&
+                         cur.find("} " + hit.structs[0] + ";") == std::string::npos) {
+                       if (!toAdd.empty())
+                         toAdd += "\n";
+                       toAdd += "// " + hit.library + " (auto-detected)\n" + hit.cDecls;
+                     }
+                   }
+                   if (applyTypes && !toAdd.empty()) {
+                     std::string next = cur.empty() ? toAdd : cur + "\n" + toAdd;
+                     CDeclResult r = ctx.session.setUserTypes(next);
+                     if (!r.errors.empty())
+                       os << "; apply_types error: " << r.errors[0].message << "\n";
+                     else
+                       os << "; loaded " << r.declared.size() << " struct definitions into user types\n";
+                   }
+                 }
                  return out;
                }});
 

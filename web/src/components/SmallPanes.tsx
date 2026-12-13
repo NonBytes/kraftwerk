@@ -48,7 +48,14 @@ export function CryptoPane() {
   const session = useStore((s) => s.session);
   const [filter, setFilter] = useState('');
   const [rows, setRows] = useState<[string, string][]>([]);
+  const [libs, setLibs] = useState<{ library: string; evidence: string[]; structs: string[] }[]>([]);
+  const [loadedMsg, setLoadedMsg] = useState('');
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (!session) { setLibs([]); setLoadedMsg(''); return; }
+    api.cryptoLibraries().then(setLibs).catch(() => setLibs([]));
+  }, [session]);
 
   useEffect(() => {
     if (!session) { setRows([]); return; }
@@ -59,12 +66,27 @@ export function CryptoPane() {
     return () => clearTimeout(t);
   }, [filter, session]);
 
+  const loadStructs = () => {
+    api.applyCryptoTypes()
+      .then((r) => setLoadedMsg(r.added > 0 ? `Loaded ${r.added} structs` : 'Already loaded'))
+      .catch(() => setLoadedMsg('Failed'));
+  };
+
   return (
     <div className="pane">
       <div className="pane-header">
         <input type="text" placeholder="Filter crypto tables…" value={filter} onChange={(e) => setFilter(e.target.value)} />
         {loading && <div className="spinner" />}
       </div>
+      {libs.length > 0 && (
+        <div className="pane-header" style={{ flexWrap: 'wrap', gap: 6, fontSize: 12, color: 'var(--fg-dim)' }}>
+          <span>
+            Libraries: {libs.map((l) => `${l.library} (${l.structs.join(', ')})`).join(' · ')}
+          </span>
+          <button onClick={loadStructs} style={{ marginLeft: 'auto', fontSize: 11 }}>Load structs</button>
+          {loadedMsg && <span style={{ color: 'var(--str)' }}>{loadedMsg}</span>}
+        </div>
+      )}
       <div className="pane-body mono">
         <VirtualList count={rows.length} render={(i, style) => {
           const [a, name] = rows[i];

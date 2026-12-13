@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <vector>
 
 namespace kraftwerk {
 class BinaryImage;
@@ -29,6 +30,20 @@ std::string detectCryptoTableAt(const BinaryImage &image, uint64_t addr);
 /// tables and returns `address -> name` (disambiguated with `_2`, ... if
 /// multiple copies of the same table exist).
 std::map<uint64_t, std::string> scanCryptoTables(const BinaryImage &image);
+
+/// A detected cryptographic library and its ready-to-load C struct definitions
+/// (e.g. OpenSSL `BIGNUM` / `AES_KEY` / `SHA256_CTX`, mbedTLS `mbedtls_mpi`,
+/// LibTomMath `mp_int`).
+struct CryptoLibraryHit {
+  std::string library;
+  std::vector<std::string> evidence;
+  std::vector<std::string> structs;
+  std::string cDecls;
+};
+
+/// Detects cryptographic libraries present in `image` by checking imports,
+/// exported/defined symbols, and embedded anchor strings.
+std::vector<CryptoLibraryHit> detectCryptoLibraries(const BinaryImage &image);
 
 } // namespace kraftwerk::service
 

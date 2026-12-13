@@ -378,6 +378,10 @@ export const api = {
     req<[Hex, string, boolean][]>('GET', `/api/strings?filter=${encodeURIComponent(filter)}`),
   crypto: (filter: string) =>
     req<[Hex, string][]>('GET', `/api/crypto?filter=${encodeURIComponent(filter)}`),
+  cryptoLibraries: () =>
+    req<{ library: string; evidence: string[]; structs: string[] }[]>('GET', '/api/crypto/libraries'),
+  applyCryptoTypes: () =>
+    req<{ ok: boolean; added: number }>('POST', '/api/crypto/apply-types', {}),
   annotations: () => req<{ names: Record<Hex, string>; comments: Record<Hex, string> }>('GET', '/api/annotations'),
   annotate: (addr: bigint, a: { name?: string; comment?: string }) =>
     req<{ ok: boolean }>('POST', '/api/annotate', { addr: hex(addr), ...a }),

@@ -306,4 +306,186 @@ std::map<uint64_t, std::string> scanCryptoTables(const BinaryImage &image) {
   return out;
 }
 
+std::vector<CryptoLibraryHit> detectCryptoLibraries(const BinaryImage &image) {
+  const bool is64 = image.arch() == BinaryImage::Arch::X86_64 ||
+                    image.arch() == BinaryImage::Arch::AArch64;
+  const char *wordTy = is64 ? "uint64_t" : "uint32_t";
+  const char *sizeTy = is64 ? "uint64_t" : "uint32_t";
+
+  struct Rule {
+    const char *library;
+    std::vector<const char *> anchors;
+    std::vector<std::string> structs;
+    std::string cDecls;
+  };
+
+  auto mkOpenSSL = [&]() -> std::string {
+    std::string w = wordTy;
+    return "typedef struct bignum_st {\n"
+           "  " + w + " *d;\n"
+           "  int top;\n"
+           "  int dmax;\n"
+           "  int neg;\n"
+           "  int flags;\n"
+           "} BIGNUM;\n"
+           "typedef struct aes_key_st {\n"
+           "  uint32_t rd_key[60];\n"
+           "  int rounds;\n"
+           "} AES_KEY;\n"
+           "typedef struct SHA256state_st {\n"
+           "  uint32_t h[8];\n"
+           "  uint32_t Nl;\n"
+           "  uint32_t Nh;\n"
+           "  uint32_t data[16];\n"
+           "  uint32_t num;\n"
+           "  uint32_t md_len;\n"
+           "} SHA256_CTX;\n"
+           "typedef struct MD5state_st {\n"
+           "  uint32_t A;\n"
+           "  uint32_t B;\n"
+           "  uint32_t C;\n"
+           "  uint32_t D;\n"
+           "  uint32_t Nl;\n"
+           "  uint32_t Nh;\n"
+           "  uint32_t data[16];\n"
+           "  uint32_t num;\n"
+           "} MD5_CTX;\n";
+  };
+
+  auto mkMbedTLS = [&]() -> std::string {
+    std::string w = wordTy, sz = sizeTy;
+    return "typedef struct mbedtls_mpi {\n"
+           "  int s;\n"
+           "  " + sz + " n;\n"
+           "  " + w + " *p;\n"
+           "} mbedtls_mpi;\n"
+           "typedef struct mbedtls_aes_context {\n"
+           "  int nr;\n"
+           "  uint32_t *rk;\n"
+           "  uint32_t buf[68];\n"
+           "} mbedtls_aes_context;\n"
+           "typedef struct mbedtls_sha256_context {\n"
+           "  uint32_t total[2];\n"
+           "  uint32_t state[8];\n"
+           "  uint8_t buffer[64];\n"
+           "  int is224;\n"
+           "} mbedtls_sha256_context;\n";
+  };
+
+  auto mkLibTom = [&]() -> std::string {
+    std::string w = wordTy;
+    return "typedef struct mp_int {\n"
+           "  int used;\n"
+           "  int alloc;\n"
+           "  int sign;\n"
+           "  " + w + " *dp;\n"
+           "} mp_int;\n";
+  };
+
+  auto mkWolfSSL = [&]() -> std::string {
+    std::string w = wordTy;
+    return "typedef struct wolfssl_mp_int {\n"
+           "  int used;\n"
+           "  int alloc;\n"
+           "  int sign;\n"
+           "  " + w + " *dp;\n"
+           "} wolfssl_mp_int;\n"
+           "typedef struct wc_Sha256 {\n"
+           "  uint32_t buffLen;\n"
+           "  uint32_t loLen;\n"
+           "  uint32_t hiLen;\n"
+           "  uint32_t digest[8];\n"
+           "  uint32_t buffer[16];\n"
+           "} wc_Sha256;\n";
+  };
+
+  auto mkCryptoPP = [&]() -> std::string {
+    std::string w = wordTy, sz = sizeTy;
+    return "typedef struct CryptoPP_Integer {\n"
+           "  " + sz + " size;\n"
+           "  " + w + " *reg;\n"
+           "  int sign;\n"
+           "} CryptoPP_Integer;\n";
+  };
+
+  const std::vector<Rule> rules = {
+      {"OpenSSL",
+       {"crypto/bn/bn_", "crypto/aes/", "crypto/evp/", "crypto/rsa/", "BN_mod_exp",
+        "BN_bin2bn", "BN_CTX_new", "EVP_EncryptInit", "EVP_DecryptFinal_ex",
+        "AES_set_encrypt_key", "OPENSSL_init_crypto"},
+       {"BIGNUM", "AES_KEY", "SHA256_CTX", "MD5_CTX"},
+       mkOpenSSL()},
+      {"mbedTLS",
+       {"mbedtls_mpi_", "mbedtls_aes_", "mbedtls_sha256_", "mbedtls_rsa_", "MBEDTLS_ERR_"},
+       {"mbedtls_mpi", "mbedtls_aes_context", "mbedtls_sha256_context"},
+       mkMbedTLS()},
+      {"LibTomMath",
+       {"mp_exptmod", "mp_init_multi", "LibTomMath", "LibTomCrypt", "rijndael_setup"},
+       {"mp_int"},
+       mkLibTom()},
+      {"wolfSSL",
+       {"wc_AesSetKey", "wc_InitSha256", "wolfSSL_", "fp_exptmod"},
+       {"wolfssl_mp_int", "wc_Sha256"},
+       mkWolfSSL()},
+      {"Crypto++",
+       {"CryptoPP::Integer", "CryptoPP::Rijndael", "CryptoPP::AES"},
+       {"CryptoPP_Integer"},
+       mkCryptoPP()},
+  };
+
+  std::vector<CryptoLibraryHit> hits;
+  for (const Rule &rule : rules) {
+    std::vector<std::string> found;
+    auto record = [&](llvm::StringRef ev) {
+      if (found.size() >= 6)
+        return;
+      for (const std::string &e : found)
+        if (e == ev)
+          return;
+      found.push_back(ev.str());
+    };
+    // 1. Check imports and symbols first (fast).
+    for (auto &[slot, name] : image.importSlots()) {
+      for (const char *anc : rule.anchors)
+        if (llvm::StringRef(name).contains(anc)) {
+          record("import:" + name);
+          break;
+        }
+      if (found.size() >= 6)
+        break;
+    }
+    for (uint64_t addr : image.functions()) {
+      auto sym = image.symbolAt(addr);
+      if (!sym || sym->empty())
+        continue;
+      for (const char *anc : rule.anchors)
+        if (llvm::StringRef(*sym).contains(anc)) {
+          record("sym:" + *sym);
+          break;
+        }
+      if (found.size() >= 6)
+        break;
+    }
+    // 2. Scan non-executable segments for anchor strings (handles stripped static builds).
+    if (found.size() < 6) {
+      for (const auto &seg : image.segments()) {
+        if (seg.executable || seg.name == ".reloc" || seg.name == ".pdata" || seg.bytes.empty())
+          continue;
+        llvm::StringRef hay(reinterpret_cast<const char *>(seg.bytes.data()), seg.bytes.size());
+        for (const char *anc : rule.anchors) {
+          if (hay.contains(anc))
+            record(std::string("str:") + anc);
+          if (found.size() >= 6)
+            break;
+        }
+        if (found.size() >= 6)
+          break;
+      }
+    }
+    if (!found.empty())
+      hits.push_back({rule.library, std::move(found), rule.structs, rule.cDecls});
+  }
+  return hits;
+}
+
 } // namespace kraftwerk::service

@@ -4344,6 +4344,44 @@ void addRoutes(httplib::Server &svr) {
     sendJson(res, std::move(arr));
   });
 
+  svr.Get("/api/crypto/libraries", [](const httplib::Request &, httplib::Response &res) {
+    NEED_SESSION(s);
+    json::Array arr;
+    for (const service::CryptoLibraryHit &hit : service::detectCryptoLibraries(*s->image())) {
+      json::Array ev, st;
+      for (const std::string &e : hit.evidence)
+        ev.push_back(e);
+      for (const std::string &n : hit.structs)
+        st.push_back(n);
+      arr.push_back(json::Object{
+          {"library", hit.library}, {"evidence", std::move(ev)}, {"structs", std::move(st)}});
+    }
+    sendJson(res, std::move(arr));
+  });
+
+  svr.Post("/api/crypto/apply-types", [](const httplib::Request &, httplib::Response &res) {
+    NEED_SESSION(s);
+    auto libs = service::detectCryptoLibraries(*s->image());
+    std::string cur = s->userTypes();
+    std::string toAdd;
+    unsigned added = 0;
+    for (const service::CryptoLibraryHit &hit : libs) {
+      if (!hit.structs.empty() && cur.find("} " + hit.structs[0] + ";") == std::string::npos) {
+        if (!toAdd.empty())
+          toAdd += "\n";
+        toAdd += "// " + hit.library + " (auto-detected)\n" + hit.cDecls;
+        added += unsigned(hit.structs.size());
+      }
+    }
+    if (toAdd.empty())
+      return sendJson(res, json::Object{{"ok", true}, {"added", 0}});
+    std::string next = cur.empty() ? toAdd : cur + "\n" + toAdd;
+    service::CDeclResult r = s->setUserTypes(next);
+    if (!r.errors.empty())
+      return sendError(res, r.errors[0].message);
+    sendJson(res, json::Object{{"ok", true}, {"added", int64_t(added)}});
+  });
+
   svr.Get("/api/annotations", [](const httplib::Request &, httplib::Response &res) {
     NEED_SESSION(s);
     json::Object names, comments;
