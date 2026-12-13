@@ -521,26 +521,52 @@ struct PdbTypes {
 /// entry stack pointer (which points at the return address).
 struct FrameRegs {
   std::optional<int64_t> sp, fp;
+  uint16_t fpReg = 0; // CodeView RegisterId for fp (e.g. RBP, R13, ...)
 };
+
+static uint16_t x64UnwindRegToCV(unsigned reg) {
+  // Windows x64 unwind register numbers 0..15 map to RAX..R15.
+  static constexpr RegisterId kMap[16] = {
+      RegisterId::RAX, RegisterId::RCX, RegisterId::RDX, RegisterId::RBX,
+      RegisterId::RSP, RegisterId::RBP, RegisterId::RSI, RegisterId::RDI,
+      RegisterId::R8,  RegisterId::R9,  RegisterId::R10, RegisterId::R11,
+      RegisterId::R12, RegisterId::R13, RegisterId::R14, RegisterId::R15,
+  };
+  return reg < 16 ? static_cast<uint16_t>(kMap[reg]) : 0;
+}
 
 /// x64: from the procedure's UNWIND_INFO (docs/debuginfo-design.md, "Stack
 /// variables"): the pushes and allocations of the prolog give RSP, a
 /// UWOP_SET_FPREG the frame register (RSP at that point + 16 * offset).
-FrameRegs x64Frame(const BinaryImage &image, uint64_t func, const FrameProcSym *fp) {
+FrameRegs x64FrameFromUnwind(const BinaryImage &image, uint64_t uiAddr,
+                             unsigned chainDepth = 0) {
   FrameRegs f;
-  auto ui = image.unwindInfoFor(func);
-  if (!ui) {
-    // A leaf without unwind info moves no stack pointer.
-    if (fp && fp->TotalFrameBytes == 0 && fp->BytesOfCalleeSavedRegisters == 0)
-      f.sp = 0;
+  if (chainDepth > 8)
     return f;
-  }
-  ArrayRef<uint8_t> b = image.bytesAt(*ui);
-  if (b.size() < 4 || ((b[0] >> 3) & 0x4 /*UNW_FLAG_CHAININFO*/))
+  ArrayRef<uint8_t> b = image.bytesAt(uiAddr);
+  if (b.size() < 4)
     return f;
+  unsigned version = b[0] & 0x7;
+  unsigned flags = b[0] >> 3;
   unsigned count = b[2], frameReg = b[3] & 0xf, frameOff = b[3] >> 4;
   if (b.size() < 4 + 2 * size_t(count))
     return f;
+
+  // If chained (UNW_FLAG_CHAININFO = 0x4), start from the parent UNWIND_INFO.
+  int64_t depth = 0;
+  if (flags & 0x4) {
+    size_t chainOff = 4 + 2 * size_t((count + 1) & ~1u);
+    if (b.size() >= chainOff + 12) {
+      uint32_t parentUnwindRva = support::endian::read32le(b.data() + chainOff + 8);
+      if (parentUnwindRva && image.imageBase()) {
+        f = x64FrameFromUnwind(image, image.imageBase() + parentUnwindRva,
+                               chainDepth + 1);
+        if (f.sp)
+          depth = -*f.sp;
+      }
+    }
+  }
+
   // The codes, latest first: (stack growth, sets the frame register).
   std::vector<std::pair<int64_t, bool>> ops;
   for (unsigned i = 0; i < count;) {
@@ -556,19 +582,34 @@ FrameRegs x64Frame(const BinaryImage &image, uint64_t func, const FrameProcSym *
       break;
     case 2: ops.push_back({int64_t(info) * 8 + 8, false}); i += 1; break; // ALLOC_SMALL
     case 3: ops.push_back({0, true}); i += 1; break;                     // SET_FPREG
-    case 4: case 6: case 8: i += 2; break;  // SAVE_NONVOL, EPILOG (v2), SAVE_XMM128
-    case 5: case 7: case 9: i += 3; break;  // the _FAR forms
-    default: return f;                      // PUSH_MACHFRAME: an interrupt frame
+    case 4: case 8: i += 2; break;                                       // SAVE_NONVOL, SAVE_XMM128
+    case 5: case 9: i += 3; break;                                       // SAVE_NONVOL_FAR, SAVE_XMM128_FAR
+    case 6: i += (version >= 2 ? 1 : 2); break;                          // EPILOG (v2: 1 slot) / SPARE (v1: 2 slots)
+    case 7: i += (version >= 2 ? 2 : 3); break;                          // SPARE_CODE
+    default: return f;                                                   // PUSH_MACHFRAME
     }
   }
-  int64_t depth = 0;
   for (auto it = ops.rbegin(); it != ops.rend(); ++it) {
     depth += it->first;
-    if (it->second && frameReg == 5 /*RBP*/)
+    if (it->second && frameReg != 0) {
       f.fp = -depth + 16 * int64_t(frameOff);
+      f.fpReg = x64UnwindRegToCV(frameReg);
+    }
   }
   f.sp = -depth;
   return f;
+}
+
+FrameRegs x64Frame(const BinaryImage &image, uint64_t func, const FrameProcSym *fp) {
+  auto ui = image.unwindInfoFor(func);
+  if (!ui) {
+    FrameRegs f;
+    // A leaf without unwind info moves no stack pointer.
+    if (fp && fp->TotalFrameBytes == 0 && fp->BytesOfCalleeSavedRegisters == 0)
+      f.sp = 0;
+    return f;
+  }
+  return x64FrameFromUnwind(image, *ui);
 }
 
 /// x86: EBP after the standard `push ebp; mov ebp, esp` (entry - 4); other
@@ -753,6 +794,7 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
   // Module streams: procedures and globals with their names and extents.
   std::map<uint64_t, bool> named;
   unsigned unplaced = 0;
+  unsigned unplacedNoUnwind = 0, unplacedNoFp = 0, unplacedOther = 0;
   auto addGlobal = [&](uint64_t a, const DataSym &data) {
     if (types && !data.Type.isNoneType())
       sink.addApplied("global:" + utohexstr(a, true),
@@ -913,14 +955,36 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
           reg = p.frame->getLocalFramePtrReg(cpu);
         }
         std::optional<int64_t> base;
-        if (reg == RegisterId::RSP || reg == RegisterId::ESP)
-          base = cpu == CPUType::X64 ? fr.sp : std::nullopt;
-        else if (reg == RegisterId::RBP || reg == RegisterId::EBP)
+        bool isStackReg = false;
+        if (reg == RegisterId::RSP || reg == RegisterId::ESP) {
+          isStackReg = true;
+          if (cpu == CPUType::X64) {
+            if (fr.sp)
+              base = fr.sp;
+            else if (p.frame)
+              base = -(int64_t(p.frame->TotalFrameBytes) +
+                       int64_t(p.frame->BytesOfCalleeSavedRegisters));
+          }
+        } else if (fr.fp && fr.fpReg != 0 && static_cast<uint16_t>(reg) == fr.fpReg) {
+          isStackReg = true;
           base = fr.fp;
-        else if (reg == RegisterId::VFRAME && cpu == CPUType::Intel80386)
-          base = 0; // x86 without a frame pointer: ESP on entry
+        } else if (reg == RegisterId::RBP || reg == RegisterId::EBP) {
+          isStackReg = true;
+          base = fr.fp;
+        } else if (reg == RegisterId::VFRAME) {
+          isStackReg = true;
+          base = 0; // virtual frame pointer = SP on entry
+        } else if (reg == RegisterId::NONE && v.reg == FramePtr && cpu == CPUType::X64) {
+          isStackReg = true;
+          base = fr.sp;
+        }
+        if (!isStackReg)
+          continue; // pointer-relative in a general register (e.g. [rcx+off]), not a stack var
         if (!base) {
           ++unplaced;
+          if (!fr.sp && !fr.fp) ++unplacedNoUnwind;
+          else if (reg == RegisterId::RBP || reg == RegisterId::EBP) ++unplacedNoFp;
+          else ++unplacedOther;
           continue;
         }
         int64_t at = *base + v.off;
@@ -1162,9 +1226,15 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
         types->type(*ti);
     }
   }
-  if (unplaced)
+  if (unplaced) {
+    std::string detail;
+    if (unplacedNoUnwind) detail += "no unwind: " + std::to_string(unplacedNoUnwind);
+    if (unplacedNoFp) detail += (detail.empty() ? "" : ", ") + std::string("no fp: ") + std::to_string(unplacedNoFp);
+    if (unplacedOther) detail += (detail.empty() ? "" : ", ") + std::string("other: ") + std::to_string(unplacedOther);
     imp.warnings.push_back(std::to_string(unplaced) +
-                           " stack variables skipped (frame register not followed)");
+                           " stack variables skipped (" +
+                           (detail.empty() ? "frame register not followed" : detail) + ")");
+  }
   // Release the PDB session and type caches before sink.finish() allocates
   // the flat entries string.
   types.reset();

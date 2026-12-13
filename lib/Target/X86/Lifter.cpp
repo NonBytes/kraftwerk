@@ -507,13 +507,40 @@ void X86FrontEnd::emitStateWrapper(ModuleOp module, func::FuncOp fn) {
 
 } // namespace
 
+static bool isReturnPreservingHelper(StringRef sym) {
+  return sym == "__security_check_cookie" ||
+         sym == "_security_check_cookie" ||
+         sym == "__chkstk" || sym == "_chkstk" ||
+         sym == "___chkstk_ms" ||
+         sym == "__alloca_probe" || sym == "__alloca_probe_16" ||
+         sym.ends_with(".__security_check_cookie") ||
+         sym.ends_with(".__chkstk");
+}
+
 FailureOr<func::FuncOp> kraftwerk::x86::liftFunction(ModuleOp module,
                                                  const BinaryImage &image,
                                                  uint64_t entry,
                                                  StringRef name,
                                                  const LiftOptions &options) {
   X86FrontEnd fe(image);
-  return common::liftFunction(fe, module, image, entry, name, options);
+  auto fn = common::liftFunction(fe, module, image, entry, name, options);
+  if (succeeded(fn)) {
+    fn->walk([&](mach::CallOp call) {
+      APInt tgt;
+      if (!matchPattern(call.getTarget(), m_ConstantInt(&tgt)))
+        return;
+      uint64_t a = tgt.getZExtValue();
+      std::string sym;
+      if (auto s = image.symbolAt(a))
+        sym = *s;
+      else if (auto imp = image.importAt(a))
+        sym = *imp;
+      if (isReturnPreservingHelper(sym))
+        call->setAttr("kraftwerk.preserves_ret",
+                      UnitAttr::get(call.getContext()));
+    });
+  }
+  return fn;
 }
 
 void kraftwerk::x86::setImportPopsHook(

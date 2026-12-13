@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api, type DebugCandidate, type DebugInfo, type DebugLoadProgress } from '../api';
 import { getState, setState, setStatus, userTypesChanged } from '../store';
 import { Modal } from './Dialogs';
@@ -20,6 +20,8 @@ export function DebugInfoDialog() {
   const [path, setPath] = useState('');
   const [checked, setChecked] = useState<DebugCandidate | null>(null);
   const [err, setErr] = useState('');
+  const [over, setOver] = useState(false);
+  const fileInput = useRef<HTMLInputElement>(null);
   useEffect(() => {
     api.debugInfo().then((d) => { setInfo(d); updateSession(d); })
       .catch((e: any) => setErr(String(e.message ?? e)));
@@ -52,6 +54,25 @@ export function DebugInfoDialog() {
     if (!path.trim()) return;
     try { setChecked(await api.checkDebugFile(path.trim())); setErr(''); }
     catch (e: any) { setChecked(null); setErr(String(e.message ?? e)); }
+  };
+  const pickFile = async (f: File) => {
+    setBusy(true);
+    setErr('');
+    try {
+      const c = await api.uploadDebugFile(f);
+      setPath(c.path);
+      setChecked(c);
+      if (c.matches) {
+        setBusy(false);
+        await load(c.path, false);
+        return;
+      }
+    } catch (e: any) {
+      setChecked(null);
+      setErr(String(e.message ?? e));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const name = getState().session?.name ?? 'The binary';
@@ -103,7 +124,18 @@ export function DebugInfoDialog() {
             <input type="text" className="mono" value={path} placeholder={pdb ? '/path/to/x.pdb' : '/path/to/x.debug'}
                    onChange={(e) => { setPath(e.target.value); setChecked(null); }}
                    onKeyDown={(e) => { if (e.key === 'Enter') void check(); }} />
-            <button className="btn" onClick={check} disabled={!path.trim()}>Check</button>
+            <button className="btn" onClick={check} disabled={!path.trim() || busy}>Check</button>
+            <button className="btn" onClick={() => fileInput.current?.click()} disabled={busy}>Browse…</button>
+            <input ref={fileInput} type="file" hidden accept={pdb ? '.pdb,.pd_' : '.debug,.dbg,.dSYM,.pdb'}
+                   onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) void pickFile(f); }} />
+          </div>
+          <div className={'dropzone' + (over ? ' over' : '')}
+               style={{ marginTop: 6, padding: '8px 10px' }}
+               onClick={() => !busy && fileInput.current?.click()}
+               onDragOver={(e) => { e.preventDefault(); setOver(true); }}
+               onDragLeave={() => setOver(false)}
+               onDrop={(e) => { e.preventDefault(); setOver(false); const f = e.dataTransfer.files[0]; if (f && !busy) void pickFile(f); }}>
+            …or drop a {pdb ? '.pdb' : 'debug'} file here / click to browse
           </div>
           {checked && <div className={checked.matches ? 'hint' : 'error-box'}>{checked.path}: {checked.matches ? 'matches' : checked.note}
             {' '}<button className="btn" disabled={busy} onClick={() => load(checked.path, !checked.matches)}

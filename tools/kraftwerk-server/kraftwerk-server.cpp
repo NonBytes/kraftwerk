@@ -34,6 +34,7 @@
 
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/SHA1.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/InitLLVM.h"
@@ -3443,16 +3444,22 @@ void addRoutes(httplib::Server &svr) {
     llvm::SmallString<256> dir;
     if (const char *xdg = getenv("XDG_CACHE_HOME"))
       dir = xdg;
+    else if (const char *localAppData = getenv("LOCALAPPDATA"))
+      dir = localAppData;
     else if (const char *home = getenv("HOME"))
       llvm::sys::path::append(dir, home, ".cache");
+    else if (const char *tmpEnv = getenv("TEMP"))
+      dir = tmpEnv;
     else
       dir = "/tmp";
     llvm::sys::path::append(dir, "kraftwerk", "uploads");
     llvm::sys::fs::create_directories(dir);
     std::string name, error;
-    llvm::SmallString<256> tmp, path;
+    llvm::SmallString<256> tmp;
     std::unique_ptr<llvm::raw_fd_ostream> os;
+    llvm::SHA1 hasher;
     bool inFile = false, seen = false;
+    static std::atomic<uint64_t> uploadSeq{0};
     bool ok = reader(
         [&](const httplib::MultipartFormData &part) {
           if (os) { // the file part ended
@@ -3466,10 +3473,9 @@ void addRoutes(httplib::Server &svr) {
           name = llvm::sys::path::filename(part.filename).str();
           if (name.empty() || name == "." || name == "..")
             name = "upload.bin";
-          path = dir;
-          llvm::sys::path::append(path, name);
-          tmp = path;
-          tmp += ".part";
+          tmp = dir;
+          llvm::sys::path::append(
+              tmp, "upload-" + std::to_string(++uploadSeq) + ".part");
           std::error_code ec;
           os = std::make_unique<llvm::raw_fd_ostream>(tmp, ec);
           if (ec) {
@@ -3480,8 +3486,11 @@ void addRoutes(httplib::Server &svr) {
           return true;
         },
         [&](const char *data, size_t len) {
-          if (inFile && os)
+          if (inFile && os) {
             os->write(data, len);
+            hasher.update(llvm::ArrayRef<uint8_t>(
+                reinterpret_cast<const uint8_t *>(data), len));
+          }
           return !os || !os->has_error();
         });
     if (os) {
@@ -3498,7 +3507,20 @@ void addRoutes(httplib::Server &svr) {
                                            : "the upload was cut off",
                        !error.empty() ? 500 : 400);
     }
-    if (std::error_code ec = llvm::sys::fs::rename(tmp, path)) {
+    // Store under <uploads>/<sha1-prefix>/<name> so different versions of a
+    // file with the same name never collide or reuse each other's cached DB.
+    auto digest = hasher.final();
+    std::string hashPrefix =
+        llvm::toHex(llvm::ArrayRef<uint8_t>(digest.data(), 8), /*LowerCase=*/true);
+    llvm::SmallString<256> slotDir = dir;
+    llvm::sys::path::append(slotDir, hashPrefix);
+    llvm::sys::fs::create_directories(slotDir);
+    llvm::SmallString<256> path = slotDir;
+    llvm::sys::path::append(path, name);
+    if (llvm::sys::fs::exists(path)) {
+      // Identical content already cached at this content-addressed path.
+      llvm::sys::fs::remove(tmp);
+    } else if (std::error_code ec = llvm::sys::fs::rename(tmp, path)) {
       llvm::sys::fs::remove(tmp);
       return sendError(res, "cannot write " + path.str().str() + ": " + ec.message(), 500);
     }
@@ -3506,6 +3528,102 @@ void addRoutes(httplib::Server &svr) {
     if (!openSession(path.str().str(), err))
       return sendError(res, name + ": " + err);
     sendJson(res, currentSessionJson());
+  });
+
+  // Upload a debug-info file (.pdb / .debug / .pd_) from the browser file picker
+  // or drag-and-drop, stream it to the content-addressed uploads cache, and
+  // check it against the currently open binary.
+  svr.Post("/api/debug-info/upload",
+           [](const httplib::Request &req, httplib::Response &res,
+              const httplib::ContentReader &reader) {
+    NEED_SESSION(s);
+    if (!req.is_multipart_form_data())
+      return sendError(res, "expected a multipart field 'file'");
+    llvm::SmallString<256> dir;
+    if (const char *xdg = getenv("XDG_CACHE_HOME"))
+      dir = xdg;
+    else if (const char *localAppData = getenv("LOCALAPPDATA"))
+      dir = localAppData;
+    else if (const char *home = getenv("HOME"))
+      llvm::sys::path::append(dir, home, ".cache");
+    else if (const char *tmpEnv = getenv("TEMP"))
+      dir = tmpEnv;
+    else
+      dir = "/tmp";
+    llvm::sys::path::append(dir, "kraftwerk", "uploads");
+    llvm::sys::fs::create_directories(dir);
+    std::string name, error;
+    llvm::SmallString<256> tmp;
+    std::unique_ptr<llvm::raw_fd_ostream> os;
+    llvm::SHA1 hasher;
+    bool inFile = false, seen = false;
+    static std::atomic<uint64_t> pdbUploadSeq{0};
+    bool ok = reader(
+        [&](const httplib::MultipartFormData &part) {
+          if (os) {
+            os->close();
+            os.reset();
+          }
+          inFile = part.name == "file" && !seen;
+          if (!inFile)
+            return true;
+          seen = true;
+          name = llvm::sys::path::filename(part.filename).str();
+          if (name.empty() || name == "." || name == "..")
+            name = "debug.pdb";
+          tmp = dir;
+          llvm::sys::path::append(
+              tmp, "pdb-upload-" + std::to_string(++pdbUploadSeq) + ".part");
+          std::error_code ec;
+          os = std::make_unique<llvm::raw_fd_ostream>(tmp, ec);
+          if (ec) {
+            error = "cannot write " + tmp.str().str() + ": " + ec.message();
+            os.reset();
+            return false;
+          }
+          return true;
+        },
+        [&](const char *data, size_t len) {
+          if (inFile && os) {
+            os->write(data, len);
+            hasher.update(llvm::ArrayRef<uint8_t>(
+                reinterpret_cast<const uint8_t *>(data), len));
+          }
+          return !os || !os->has_error();
+        });
+    if (os) {
+      os->close();
+      if (os->has_error() && error.empty())
+        error = "cannot write " + tmp.str().str() + ": " + os->error().message();
+      os.reset();
+    }
+    if (!ok || !error.empty() || !seen) {
+      if (!tmp.empty())
+        llvm::sys::fs::remove(tmp);
+      return sendError(res, !error.empty() ? error
+                            : !seen        ? "expected a multipart field 'file'"
+                                           : "the upload was cut off",
+                       !error.empty() ? 500 : 400);
+    }
+    auto digest = hasher.final();
+    std::string hashPrefix =
+        llvm::toHex(llvm::ArrayRef<uint8_t>(digest.data(), 8), /*LowerCase=*/true);
+    llvm::SmallString<256> slotDir = dir;
+    llvm::sys::path::append(slotDir, hashPrefix);
+    llvm::sys::fs::create_directories(slotDir);
+    llvm::SmallString<256> path = slotDir;
+    llvm::sys::path::append(path, name);
+    if (llvm::sys::fs::exists(path)) {
+      llvm::sys::fs::remove(tmp);
+    } else if (std::error_code ec = llvm::sys::fs::rename(tmp, path)) {
+      llvm::sys::fs::remove(tmp);
+      return sendError(res, "cannot write " + path.str().str() + ": " + ec.message(), 500);
+    }
+    DebugLocation loc = s->debugLocation();
+    if (loc.kind == DebugLocation::Kind::None)
+      return sendError(res, "the binary names no debug info to check against", 400);
+    DebugCandidate c = checkDebugFile(loc, s->path(), path.str().str());
+    sendJson(res, candidateJson(c));
   });
 
   //===--- DEX/APK (DexSession) -------------------------------------------===//
@@ -6402,7 +6520,8 @@ int main(int argc, char **argv) {
     bool safe = req.method == "GET" || req.method == "HEAD" ||
                 req.method == "OPTIONS";
     constexpr uint64_t kMaxBody = 512ull << 20;
-    if (req.path != "/api/upload" && req.has_header("Content-Length") &&
+    if (req.path != "/api/upload" && req.path != "/api/debug-info/upload" &&
+        req.has_header("Content-Length") &&
         req.get_header_value_u64("Content-Length") > kMaxBody) {
       res.status = 413;
       res.set_content("{\"error\":\"request body over 512 MiB\"}", "application/json");

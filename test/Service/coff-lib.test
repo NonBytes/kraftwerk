@@ -1,0 +1,16 @@
+// RUN: %clang --target=x86_64-pc-windows-msvc -O1 -c %S/../Inputs/coff-lib-a.c -o %t-a.obj
+// RUN: %clang --target=x86_64-pc-windows-msvc -O1 -c %S/../Inputs/coff-lib-b.c -o %t-b.obj
+// RUN: llvm-lib /out:%t.lib %t-a.obj %t-b.obj
+// RUN: %kraftwerk_server %t.lib --tool=list_functions | FileCheck %s --check-prefix=FUNCS
+// RUN: %kraftwerk_server %t.lib --tool=search_strings --tool-args='{"pattern":"kraftwerk-lib"}' | FileCheck %s --check-prefix=STRS
+// RUN: %kraftwerk_server %t.lib --tool=lift --tool-args='{"addr":"compute_and_send","view":"c"}' | FileCheck %s --check-prefix=LIFT
+
+// FUNCS-DAG: helper_add
+// FUNCS-DAG: get_banner
+// FUNCS-DAG: compute_and_send
+
+// STRS: kraftwerk-lib-hello
+
+// LIFT: compute_and_send
+// LIFT: helper_add(
+// LIFT: ext_sink(

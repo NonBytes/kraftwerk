@@ -2652,6 +2652,18 @@ bool addCWrapper(llvm::Module &m, const std::string &name,
 
 /// `kraftwerk.field` metadata on a named field address: the record and the
 /// field ("_STARTUPINFOW", "dwFlags"), for the pseudo C's constant names.
+/// Compiler runtime helpers (MSVC stack cookie checks, stack probes) that
+/// preserve the caller's return value registers (rax / xmm0 / x0) across calls.
+static bool preservesReturnReg(llvm::StringRef name) {
+  return name == "__security_check_cookie" ||
+         name == "_security_check_cookie" ||
+         name == "__chkstk" || name == "_chkstk" ||
+         name == "___chkstk_ms" ||
+         name == "__alloca_probe" || name == "__alloca_probe_16" ||
+         name.ends_with(".__security_check_cookie") ||
+         name.ends_with(".__chkstk");
+}
+
 /// A caller-saved register read after a call the callee does not set (a
 /// result register it leaves, xmm0 after a function returning in rax): what
 /// the callee's own calls left there, unknown. Poison lets LLVM drop junk
@@ -3097,6 +3109,8 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
   std::vector<llvm::ExtractValueInst *> uses;
   for (llvm::User *u : c->users())
     uses.push_back(llvm::cast<llvm::ExtractValueInst>(u));
+  llvm::StringRef calleeName =
+      nc->getCalledFunction() ? nc->getCalledFunction()->getName() : "";
   for (llvm::ExtractValueInst *ev : uses) {
     unsigned i = ev->getIndices()[0];
     llvm::Value *r;
@@ -3108,12 +3122,12 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
       r = d0;
     else if (i == kFpRet && xmm0)
       r = xmm0;
-    else if (ci.calleeSaved.test(i) || i == kSp || i == kMemIdx)
+    else if (ci.calleeSaved.test(i) || i == kSp || i == kMemIdx ||
+             ((i == kRet || i == kFpRet) && preservesReturnReg(calleeName)))
       r = state(i);
     else if (ci.calleeSavedLow64.test(i) && ev->getType()->isIntegerTy(128))
       r = b.CreateZExt(b.CreateTrunc(state(i), b.getInt64Ty()), ev->getType());
-    else if (llvm::Value *k = clobberedAfterCall(
-                 b, ev, *ci.arch, nc->getCalledFunction() ? nc->getCalledFunction()->getName() : ""))
+    else if (llvm::Value *k = clobberedAfterCall(b, ev, *ci.arch, calleeName))
       r = k;
     else if (llvm::any_of(ev->users(), [](const llvm::User *u) {
                return !llvm::isa<llvm::CallBase, llvm::ReturnInst>(u);
@@ -5148,7 +5162,8 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
         r = ev->getType()->getIntegerBitWidth() > fpRet
                 ? b.CreateZExt(xmm0, ev->getType())
                 : xmm0;
-      else if (ci.calleeSaved.test(i) || i == kSp || i == kMemIdx)
+      else if (ci.calleeSaved.test(i) || i == kSp || i == kMemIdx ||
+               ((i == kRet || i == kFpRet) && preservesReturnReg(name)))
         r = state(i);
       else if (ci.calleeSavedLow64.test(i) && ev->getType()->isIntegerTy(128))
         r = b.CreateZExt(b.CreateTrunc(state(i), b.getInt64Ty()), ev->getType());

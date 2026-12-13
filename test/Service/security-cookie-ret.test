@@ -1,0 +1,9 @@
+// RUN: %clang --target=x86_64-pc-windows-msvc -c %S/../Inputs/security-cookie-ret.s -o %t.obj
+// RUN: llvm-lib /out:%t.lib %t.obj
+// RUN: %kraftwerk_server %t.lib --tool=lift --tool-args='{"addr":"ret_across_cookie","view":"c","abi":"win64"}' | FileCheck %s
+
+// CHECK-NOT: rax_after___security_check_cookie
+// CHECK-NOT: __security_check_cookie
+// CHECK: ret_across_cookie
+// CHECK: return
+// CHECK-SAME: + 7

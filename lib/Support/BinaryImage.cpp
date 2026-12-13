@@ -3,7 +3,9 @@
 
 #include <set>
 
+#include "llvm/Object/Archive.h"
 #include "llvm/Object/COFF.h"
+#include "llvm/Object/COFFImportFile.h"
 #include "llvm/Object/ELFObjectFile.h"
 #include "llvm/Object/MachO.h"
 #include "llvm/Object/MachOUniversal.h"
@@ -338,7 +340,490 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
   return loadBuffer(std::move(data), path);
 }
 
+Expected<BinaryImage> BinaryImage::loadCoffArchive(const MemoryBuffer &data,
+                                                   StringRef path) {
+  auto archOrErr = Archive::create(data.getMemBufferRef());
+  if (!archOrErr)
+    return archOrErr.takeError();
+  Archive &arch = **archOrErr;
+
+  struct ObjMember {
+    std::string name;
+    std::unique_ptr<COFFObjectFile> coff;
+    // 1-based COFF section index -> index into img.segs (-1 if unmapped)
+    std::vector<int> secToSeg;
+  };
+
+  std::vector<ObjMember> objs;
+  std::vector<std::pair<std::string, std::string>> shortImports; // (dll, sym)
+  unsigned skippedBitcode = 0, skippedOther = 0;
+
+  Error childErr = Error::success();
+  for (const Archive::Child &c : arch.children(childErr)) {
+    auto bufOrErr = c.getMemoryBufferRef();
+    if (!bufOrErr) {
+      consumeError(bufOrErr.takeError());
+      ++skippedOther;
+      continue;
+    }
+    MemoryBufferRef mb = *bufOrErr;
+    file_magic magic = identify_magic(mb.getBuffer());
+    if (magic == file_magic::coff_object) {
+      auto coffOrErr = ObjectFile::createCOFFObjectFile(mb);
+      if (!coffOrErr) {
+        consumeError(coffOrErr.takeError());
+        ++skippedOther;
+        continue;
+      }
+      std::string mName;
+      if (auto n = c.getName())
+        mName = sys::path::filename(*n).str();
+      else
+        consumeError(n.takeError());
+      ObjMember om;
+      om.name = std::move(mName);
+      om.coff = std::move(*coffOrErr);
+      objs.push_back(std::move(om));
+    } else if (magic == file_magic::coff_import_library) {
+      auto imp = std::make_unique<COFFImportFile>(mb);
+      const coff_import_header *hdr = imp->getCOFFImportHeader();
+      if (hdr) {
+        // String table immediately follows the 20-byte coff_import_header:
+        // symbolName\0dllName\0
+        StringRef raw = mb.getBuffer();
+        if (raw.size() > sizeof(coff_import_header)) {
+          StringRef tail = raw.drop_front(sizeof(coff_import_header));
+          size_t nul1 = tail.find('\0');
+          StringRef sym = nul1 == StringRef::npos ? tail : tail.take_front(nul1);
+          StringRef rest = nul1 == StringRef::npos ? "" : tail.drop_front(nul1 + 1);
+          size_t nul2 = rest.find('\0');
+          StringRef dll = nul2 == StringRef::npos ? rest : rest.take_front(nul2);
+          if (!sym.empty())
+            shortImports.emplace_back(dll.str(), sym.str());
+        }
+      }
+    } else if (magic == file_magic::coff_cl_gl_object ||
+               magic == file_magic::bitcode) {
+      ++skippedBitcode;
+    } else {
+      ++skippedOther;
+    }
+  }
+  if (childErr)
+    return std::move(childErr);
+
+  if (objs.empty() && shortImports.empty())
+    return createStringError("archive '" + path + "' contains no COFF objects or imports");
+
+  BinaryImage img;
+  img.peFormat = true;
+
+  // Determine architecture from the first COFF object (or default to X86_64 for pure import libs).
+  if (!objs.empty()) {
+    switch (objs[0].coff->getMachine()) {
+    case COFF::IMAGE_FILE_MACHINE_AMD64: img.archKind = Arch::X86_64; break;
+    case COFF::IMAGE_FILE_MACHINE_I386: img.archKind = Arch::X86_32; break;
+    case COFF::IMAGE_FILE_MACHINE_ARM64: img.archKind = Arch::AArch64; break;
+    case COFF::IMAGE_FILE_MACHINE_ARMNT:
+    case COFF::IMAGE_FILE_MACHINE_ARM: img.archKind = Arch::ARM; break;
+    default: img.archKind = Arch::X86_64; break;
+    }
+  } else {
+    img.archKind = Arch::X86_64;
+  }
+
+  const bool is64 = (img.archKind == Arch::X86_64 || img.archKind == Arch::AArch64);
+  const uint64_t baseAddr = is64 ? 0x140000000ull : 0x10000000ull;
+  const uint64_t ptrSize = is64 ? 8 : 4;
+  img.peBase = baseAddr;
+
+  // Step 1: Map every non-discardable section of every COFF object to a synthetic VA.
+  uint64_t nextVA = baseAddr + 0x1000;
+  for (auto &om : objs) {
+    uint32_t numSecs = om.coff->getNumberOfSections();
+    om.secToSeg.assign(numSecs + 1, -1);
+    for (uint32_t sIdx = 1; sIdx <= numSecs; ++sIdx) {
+      auto csOrErr = om.coff->getSection(sIdx);
+      if (!csOrErr) {
+        consumeError(csOrErr.takeError());
+        continue;
+      }
+      const coff_section *cs = *csOrErr;
+      if (!cs)
+        continue;
+      uint32_t ch = cs->Characteristics;
+      if (ch & (COFF::IMAGE_SCN_LNK_REMOVE | COFF::IMAGE_SCN_LNK_INFO |
+                COFF::IMAGE_SCN_MEM_DISCARDABLE))
+        continue;
+      StringRef secName;
+      if (auto n = om.coff->getSectionName(cs))
+        secName = *n;
+      else
+        consumeError(n.takeError());
+      if (secName.starts_with(".debug") || secName == ".drectve" ||
+          secName == ".llvm_addrsig" || secName == ".chks64" ||
+          secName == ".sxdata" || secName == ".00cfg")
+        continue;
+
+      uint32_t sz = std::max<uint32_t>(cs->SizeOfRawData, cs->VirtualSize);
+      if (sz == 0)
+        continue;
+
+      // Align section VA to 16 bytes (or 64 bytes for code sections).
+      uint64_t align = (ch & COFF::IMAGE_SCN_CNT_CODE) ? 64 : 16;
+      nextVA = (nextVA + align - 1) & ~(align - 1);
+
+      Segment seg;
+      seg.addr = nextVA;
+      seg.name = om.name.empty() ? secName.str() : (om.name + ":" + secName.str());
+      seg.executable = (ch & (COFF::IMAGE_SCN_MEM_EXECUTE | COFF::IMAGE_SCN_CNT_CODE)) != 0;
+      seg.writable = (ch & COFF::IMAGE_SCN_MEM_WRITE) != 0;
+      seg.readable = true;
+
+      if (ch & COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA) {
+        seg.bytes.assign(sz, 0);
+      } else {
+        ArrayRef<uint8_t> rawBytes;
+        if (auto ec = om.coff->getSectionContents(cs, rawBytes))
+          seg.bytes.assign(sz, 0);
+        else {
+          seg.bytes.assign(rawBytes.begin(), rawBytes.end());
+          if (seg.bytes.size() < sz)
+            seg.bytes.resize(sz, 0);
+        }
+      }
+
+      om.secToSeg[sIdx] = static_cast<int>(img.segs.size());
+      img.segs.push_back(std::move(seg));
+      nextVA += sz;
+    }
+    // Page-align between object files so functions from different .objs don't bleed together
+    nextVA = (nextVA + 0xfff) & ~uint64_t(0xfff);
+  }
+
+  // Step 2: Collect all defined symbols (global & local) and function starts.
+  StringMap<uint64_t> globalSyms;
+  std::set<uint64_t> seenFuncs;
+  for (auto &om : objs) {
+    uint32_t nSyms = om.coff->getNumberOfSymbols();
+    for (uint32_t i = 0; i < nSyms; ++i) {
+      auto symOrErr = om.coff->getSymbol(i);
+      if (!symOrErr) {
+        consumeError(symOrErr.takeError());
+        continue;
+      }
+      COFFSymbolRef sym = *symOrErr;
+      uint32_t numAux = sym.getNumberOfAuxSymbols();
+      int32_t secNum = sym.getSectionNumber();
+      if (secNum > 0 && static_cast<size_t>(secNum) < om.secToSeg.size()) {
+        int segIdx = om.secToSeg[secNum];
+        if (segIdx >= 0) {
+          const Segment &seg = img.segs[segIdx];
+          uint64_t addr = seg.addr + sym.getValue();
+          StringRef name;
+          if (auto n = om.coff->getSymbolName(sym))
+            name = *n;
+          else
+            consumeError(n.takeError());
+
+          uint8_t sc = sym.getStorageClass();
+          bool isExt = (sc == COFF::IMAGE_SYM_CLASS_EXTERNAL);
+          bool isStatic = (sc == COFF::IMAGE_SYM_CLASS_STATIC);
+          bool isSecSym = (isStatic && sym.getValue() == 0 && numAux > 0);
+          if (!name.empty() && !isSecSym) {
+            if (isExt || !img.symbols.count(name))
+              img.symbols[name] = addr;
+            if (isExt && !globalSyms.count(name))
+              globalSyms[name] = addr;
+            img.byAddr.emplace_back(addr, name.str());
+
+            bool isFunc = (sym.getComplexType() == COFF::IMAGE_SYM_DTYPE_FUNCTION) ||
+                          (seg.executable && (isExt || isStatic) &&
+                           !name.starts_with("$") && !name.starts_with("."));
+            if (isFunc && seg.executable && seenFuncs.insert(addr).second)
+              img.funcs.push_back(addr);
+          }
+        }
+      }
+      i += numAux;
+    }
+  }
+
+  // Step 3: Collect all undefined external symbols & short imports into synthetic
+  // .idata (IAT slots) and .plt (call thunks) segments so calls resolve cleanly.
+  std::vector<std::string> externNames;
+  StringMap<uint32_t> externIndex;
+  auto internExtern = [&](StringRef rawName) -> uint32_t {
+    StringRef base = rawName.starts_with("__imp_") ? rawName.drop_front(6) : rawName;
+    auto it = externIndex.find(base);
+    if (it != externIndex.end())
+      return it->second;
+    uint32_t idx = static_cast<uint32_t>(externNames.size());
+    externIndex[base] = idx;
+    externNames.push_back(base.str());
+    return idx;
+  };
+
+  for (auto &om : objs) {
+    uint32_t nSyms = om.coff->getNumberOfSymbols();
+    for (uint32_t i = 0; i < nSyms; ++i) {
+      auto symOrErr = om.coff->getSymbol(i);
+      if (!symOrErr) {
+        consumeError(symOrErr.takeError());
+        continue;
+      }
+      COFFSymbolRef sym = *symOrErr;
+      uint32_t numAux = sym.getNumberOfAuxSymbols();
+      if (sym.getSectionNumber() == 0 &&
+          sym.getStorageClass() == COFF::IMAGE_SYM_CLASS_EXTERNAL) {
+        StringRef name;
+        if (auto n = om.coff->getSymbolName(sym))
+          name = *n;
+        else
+          consumeError(n.takeError());
+        if (!name.empty() && !globalSyms.count(name))
+          internExtern(name);
+      }
+      i += numAux;
+    }
+  }
+  for (const auto &[dll, sym] : shortImports)
+    internExtern(sym);
+
+  uint64_t idataAddr = (nextVA + 0xfff) & ~uint64_t(0xfff);
+  uint64_t pltAddr = 0;
+  constexpr uint64_t kThunkSize = 16;
+
+  if (!externNames.empty()) {
+    Segment idata;
+    idata.addr = idataAddr;
+    idata.name = ".idata";
+    idata.readable = true;
+    idata.writable = false;
+    idata.executable = false;
+    idata.bytes.assign(externNames.size() * ptrSize, 0);
+    img.segs.push_back(std::move(idata));
+
+    pltAddr = (idataAddr + externNames.size() * ptrSize + 0xfff) & ~uint64_t(0xfff);
+    Segment plt;
+    plt.addr = pltAddr;
+    plt.name = ".plt";
+    plt.readable = true;
+    plt.writable = false;
+    plt.executable = true;
+    plt.bytes.assign(externNames.size() * kThunkSize, 0xCC);
+    for (size_t i = 0; i < externNames.size(); ++i) {
+      uint64_t slot = idataAddr + i * ptrSize;
+      uint64_t thunk = pltAddr + i * kThunkSize;
+      uint8_t *p = plt.bytes.data() + i * kThunkSize;
+      if (img.archKind == Arch::X86_64) {
+        // jmp qword ptr [rip + disp32]
+        int32_t disp = static_cast<int32_t>(slot - (thunk + 6));
+        p[0] = 0xFF;
+        p[1] = 0x25;
+        support::endian::write32le(p + 2, static_cast<uint32_t>(disp));
+      } else if (img.archKind == Arch::X86_32) {
+        // jmp dword ptr [abs32]
+        p[0] = 0xFF;
+        p[1] = 0x25;
+        support::endian::write32le(p + 2, static_cast<uint32_t>(slot));
+      } else if (img.archKind == Arch::AArch64) {
+        // ret (0xD65F03C0)
+        support::endian::write32le(p, 0xD65F03C0u);
+      }
+      img.imports[slot] = externNames[i];
+      img.thunks[thunk] = externNames[i];
+      img.symbols[externNames[i]] = thunk;
+      img.byAddr.emplace_back(slot, "__imp_" + externNames[i]);
+      img.byAddr.emplace_back(thunk, externNames[i]);
+    }
+    img.segs.push_back(std::move(plt));
+  }
+
+  for (const auto &[dll, sym] : shortImports) {
+    Export ex;
+    ex.name = sym;
+    ex.forwarder = dll + "!" + sym;
+    auto it = externIndex.find(sym);
+    if (it != externIndex.end())
+      ex.addr = idataAddr + it->second * ptrSize;
+    img.exportList.push_back(std::move(ex));
+  }
+
+  // Step 4: Apply COFF relocations in every mapped section.
+  for (auto &om : objs) {
+    uint32_t numSecs = om.coff->getNumberOfSections();
+    for (uint32_t sIdx = 1; sIdx <= numSecs; ++sIdx) {
+      int segIdx = om.secToSeg[sIdx];
+      if (segIdx < 0)
+        continue;
+      auto csOrErr = om.coff->getSection(sIdx);
+      if (!csOrErr || !*csOrErr) {
+        if (!csOrErr) consumeError(csOrErr.takeError());
+        continue;
+      }
+      const coff_section *cs = *csOrErr;
+      Segment &seg = img.segs[segIdx];
+
+      for (const coff_relocation &rel : om.coff->getRelocations(cs)) {
+        uint32_t off = rel.VirtualAddress;
+        if (off >= seg.bytes.size())
+          continue;
+        auto symOrErr = om.coff->getSymbol(rel.SymbolTableIndex);
+        if (!symOrErr) {
+          consumeError(symOrErr.takeError());
+          continue;
+        }
+        COFFSymbolRef sym = *symOrErr;
+
+        // Resolve target address S
+        uint64_t S = 0;
+        bool resolved = false;
+        int32_t targetSec = sym.getSectionNumber();
+        if (targetSec > 0 && static_cast<size_t>(targetSec) < om.secToSeg.size() &&
+            om.secToSeg[targetSec] >= 0) {
+          S = img.segs[om.secToSeg[targetSec]].addr + sym.getValue();
+          resolved = true;
+        } else {
+          StringRef name;
+          if (auto n = om.coff->getSymbolName(sym))
+            name = *n;
+          else
+            consumeError(n.takeError());
+          if (!name.empty()) {
+            if (auto it = globalSyms.find(name); it != globalSyms.end()) {
+              S = it->second;
+              resolved = true;
+            } else {
+              bool isImp = name.starts_with("__imp_");
+              StringRef base = isImp ? name.drop_front(6) : name;
+              if (auto it = externIndex.find(base); it != externIndex.end()) {
+                S = isImp ? (idataAddr + it->second * ptrSize)
+                          : (pltAddr + it->second * kThunkSize);
+                resolved = true;
+              }
+            }
+          }
+        }
+        if (!resolved)
+          continue;
+
+        uint64_t P = seg.addr + off;
+        uint8_t *dst = seg.bytes.data() + off;
+
+        if (img.archKind == Arch::X86_64) {
+          switch (rel.Type) {
+          case COFF::IMAGE_REL_AMD64_ADDR64:
+            if (off + 8 <= seg.bytes.size())
+              support::endian::write64le(dst, support::endian::read64le(dst) + S);
+            break;
+          case COFF::IMAGE_REL_AMD64_ADDR32:
+            if (off + 4 <= seg.bytes.size())
+              support::endian::write32le(dst, support::endian::read32le(dst) + static_cast<uint32_t>(S));
+            break;
+          case COFF::IMAGE_REL_AMD64_ADDR32NB:
+            if (off + 4 <= seg.bytes.size())
+              support::endian::write32le(dst, support::endian::read32le(dst) + static_cast<uint32_t>(S - baseAddr));
+            break;
+          case COFF::IMAGE_REL_AMD64_REL32:
+          case COFF::IMAGE_REL_AMD64_REL32_1:
+          case COFF::IMAGE_REL_AMD64_REL32_2:
+          case COFF::IMAGE_REL_AMD64_REL32_3:
+          case COFF::IMAGE_REL_AMD64_REL32_4:
+          case COFF::IMAGE_REL_AMD64_REL32_5: {
+            uint64_t extra = rel.Type - COFF::IMAGE_REL_AMD64_REL32;
+            if (off + 4 <= seg.bytes.size()) {
+              int32_t addend = static_cast<int32_t>(support::endian::read32le(dst));
+              int64_t delta = static_cast<int64_t>(S) - static_cast<int64_t>(P + 4 + extra) + addend;
+              support::endian::write32le(dst, static_cast<uint32_t>(static_cast<int32_t>(delta)));
+            }
+            break;
+          }
+          default:
+            break;
+          }
+        } else if (img.archKind == Arch::X86_32) {
+          switch (rel.Type) {
+          case COFF::IMAGE_REL_I386_DIR32:
+            if (off + 4 <= seg.bytes.size())
+              support::endian::write32le(dst, support::endian::read32le(dst) + static_cast<uint32_t>(S));
+            break;
+          case COFF::IMAGE_REL_I386_DIR32NB:
+            if (off + 4 <= seg.bytes.size())
+              support::endian::write32le(dst, support::endian::read32le(dst) + static_cast<uint32_t>(S - baseAddr));
+            break;
+          case COFF::IMAGE_REL_I386_REL32:
+            if (off + 4 <= seg.bytes.size()) {
+              int32_t addend = static_cast<int32_t>(support::endian::read32le(dst));
+              int64_t delta = static_cast<int64_t>(S) - static_cast<int64_t>(P + 4) + addend;
+              support::endian::write32le(dst, static_cast<uint32_t>(static_cast<int32_t>(delta)));
+            }
+            break;
+          default:
+            break;
+          }
+        } else if (img.archKind == Arch::AArch64 && off + 4 <= seg.bytes.size()) {
+          uint32_t insn = support::endian::read32le(dst);
+          switch (rel.Type) {
+          case COFF::IMAGE_REL_ARM64_ADDR64:
+            if (off + 8 <= seg.bytes.size())
+              support::endian::write64le(dst, support::endian::read64le(dst) + S);
+            break;
+          case COFF::IMAGE_REL_ARM64_BRANCH26: {
+            int64_t disp = (static_cast<int64_t>(S) - static_cast<int64_t>(P)) >> 2;
+            insn = (insn & 0xFC000000u) | (static_cast<uint32_t>(disp) & 0x03FFFFFFu);
+            support::endian::write32le(dst, insn);
+            break;
+          }
+          case COFF::IMAGE_REL_ARM64_PAGEBASE_REL21: {
+            int64_t pageDelta = static_cast<int64_t>(S & ~0xFFFull) - static_cast<int64_t>(P & ~0xFFFull);
+            uint32_t imm = static_cast<uint32_t>(pageDelta >> 12);
+            insn = (insn & 0x9F00001Fu) | ((imm & 3u) << 29) | (((imm >> 2) & 0x7FFFFu) << 5);
+            support::endian::write32le(dst, insn);
+            break;
+          }
+          case COFF::IMAGE_REL_ARM64_PAGEOFFSET_12A: {
+            uint32_t imm12 = static_cast<uint32_t>(S & 0xFFFu);
+            insn = (insn & 0xFFC003FFu) | (imm12 << 10);
+            support::endian::write32le(dst, insn);
+            break;
+          }
+          case COFF::IMAGE_REL_ARM64_PAGEOFFSET_12L: {
+            uint32_t shift = (insn >> 30) & 3u;
+            uint32_t imm12 = static_cast<uint32_t>((S & 0xFFFu) >> shift);
+            insn = (insn & 0xFFC003FFu) | (imm12 << 10);
+            support::endian::write32le(dst, insn);
+            break;
+          }
+          default:
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  std::sort(img.funcs.begin(), img.funcs.end());
+  img.funcs.erase(std::unique(img.funcs.begin(), img.funcs.end()), img.funcs.end());
+  std::sort(img.byAddr.begin(), img.byAddr.end(),
+            [](const auto &a, const auto &b) { return a.first < b.first; });
+  if (!img.funcs.empty())
+    img.entry = img.funcs.front();
+
+  std::string note = "Windows COFF archive (.lib): " + std::to_string(objs.size()) +
+                     " object(s), " + std::to_string(img.funcs.size()) + " function(s)";
+  if (!shortImports.empty())
+    note += ", " + std::to_string(shortImports.size()) + " import(s)";
+  if (skippedBitcode > 0)
+    note += " (skipped " + std::to_string(skippedBitcode) + " LTCG/bitcode member(s))";
+  img.notes.push_back(std::move(note));
+
+  return img;
+}
+
 Expected<BinaryImage> BinaryImage::loadBuffer(std::unique_ptr<MemoryBuffer> data, StringRef path) {
+  if (identify_magic(data->getBuffer()) == file_magic::archive)
+    return loadCoffArchive(*data, path);
   // A universal (fat) Mach-O file: one slice, the preferred one (see
   // setPreferredSlice), said in a load note.
   std::string sliceNote;

@@ -279,6 +279,8 @@ public:
 private:
   static llvm::Expected<BinaryImage> loadBuffer(std::unique_ptr<llvm::MemoryBuffer> data,
                                                 llvm::StringRef path);
+  static llvm::Expected<BinaryImage> loadCoffArchive(const llvm::MemoryBuffer &data,
+                                                     llvm::StringRef path);
   std::shared_ptr<const MiniDump> dumpMem;
   Arch archKind = Arch::Unknown;
   bool bpfBigEndian = false;

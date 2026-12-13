@@ -471,10 +471,21 @@ DebugLocation service::locateDebugInfo(StringRef binaryPath, const LocateOptions
       }
       StringRef base = baseName(pdbName);
       // 1. The path in the record (an absolute path of this system, or
-      //    relative to the binary; a Windows drive path cannot exist here).
-      if (!pdbName.empty() && pdbName.find('\\') == StringRef::npos &&
-          !(pdbName.size() > 1 && pdbName[1] == ':'))
-        s.add(sys::path::is_absolute(pdbName) ? pdbName.str() : pathJoin(dir, pdbName));
+      //    relative to the binary).
+      if (!pdbName.empty()) {
+#ifdef _WIN32
+        bool isWinAbs = (pdbName.size() > 1 && pdbName[1] == ':') ||
+                        pdbName.starts_with("\\\\");
+        if (isWinAbs || sys::path::is_absolute(pdbName))
+          s.add(pdbName);
+        else
+          s.add(pathJoin(dir, pdbName));
+#else
+        if (pdbName.find('\\') == StringRef::npos &&
+            !(pdbName.size() > 1 && pdbName[1] == ':'))
+          s.add(sys::path::is_absolute(pdbName) ? pdbName.str() : pathJoin(dir, pdbName));
+#endif
+      }
       // 2. Its file name beside the binary; 3. the binary's stem + .pdb.
       if (!base.empty())
         s.add(pathJoin(dir, base));

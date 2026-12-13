@@ -1117,6 +1117,27 @@ class Printer {
     // Kraftwerk: a slot of the own stack that is a local.
     if (const Local *l = LocalAt(ptr); l && l->type == t)
       return {l->name, kPrimary};
+    // Kraftwerk: Win64 stack-passed arguments (rsp + 0x28, +0x30, ...) and
+    // PDB-declared struct locals/arrays on the rsp frame.
+    if (auto roff = RspOff(ptr)) {
+      if (!lvalue) {
+        if (auto it = rsp_stack_args.find(*roff); it != rsp_stack_args.end())
+          return {it->second.second, kPrimary};
+      }
+      for (const RspStruct &rs : rsp_structs) {
+        if (*roff >= rs.off && *roff < rs.off + int64_t(rs.totalSize)) {
+          uint64_t rel = uint64_t(*roff - rs.off);
+          uint64_t idx = rs.elemSize ? rel / rs.elemSize : 0;
+          uint64_t foff = rs.elemSize ? rel % rs.elemSize : rel;
+          std::string field = rs.rec->fieldAt(foff);
+          if (!field.empty()) {
+            if (rs.totalSize > rs.elemSize)
+              return {rs.name + "[" + std::to_string(idx) + "]." + field, kPrimary};
+            return {rs.name + "." + field, kPrimary};
+          }
+        }
+      }
+    }
     // Kraftwerk: a global declared with a type (apply_type, debug info),
     // accessed as a whole: its name (or the address as that type).
     if (const auto *v = AppliedGlobal(ptr, t)) {
@@ -1860,6 +1881,144 @@ class Printer {
   std::map<int64_t, StackBuf> stack_bufs;
   std::set<int64_t> used_stack_bufs;
   std::map<const llvm::StoreInst *, InlineStrcpy> inline_strcpys;
+  const llvm::Argument *rsp_arg = nullptr;
+  std::map<int64_t, std::pair<std::string, std::string>> rsp_stack_args; // off -> (type, name)
+  struct RspStruct {
+    int64_t off = 0;
+    uint64_t elemSize = 0;
+    uint64_t totalSize = 0;
+    const kraftwerk::service::RecordType *rec = nullptr;
+    std::string name;
+  };
+  std::vector<RspStruct> rsp_structs;
+
+  // Constant byte offset from an `rsp` parameter (inttoptr(rsp + C) / inttoptr(rsp - C)).
+  std::optional<int64_t> RspOff(const llvm::Value *p) const {
+    if (!rsp_arg)
+      return std::nullopt;
+    const llvm::Value *x = p;
+    if (auto *ip = llvm::dyn_cast<llvm::IntToPtrInst>(x))
+      x = ip->getOperand(0);
+    else if (auto *ce = llvm::dyn_cast<llvm::ConstantExpr>(x);
+             ce && ce->getOpcode() == llvm::Instruction::IntToPtr)
+      x = ce->getOperand(0);
+    int64_t off = 0;
+    for (int d = 0; d < 4; ++d) {
+      if (auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(x)) {
+        if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
+          if (bo->getOpcode() == llvm::Instruction::Add) {
+            off += k->getSExtValue();
+            x = bo->getOperand(0);
+            continue;
+          }
+          if (bo->getOpcode() == llvm::Instruction::Sub) {
+            off -= k->getSExtValue();
+            x = bo->getOperand(0);
+            continue;
+          }
+        }
+      }
+      break;
+    }
+    if (x == rsp_arg)
+      return off;
+    return std::nullopt;
+  }
+
+  // Name Win64 stack-passed parameters (rsp + 0x28, +0x30, ...), hide pushed
+  // return addresses (&sub_...) stored right before calls, and map PDB struct
+  // locals/arrays on the rsp frame.
+  void FindRspCleanup() {
+    if (flat)
+      return;
+    for (const auto &a : F.args()) {
+      if (a.getName() == "rsp" && a.getType()->isIntegerTy(64)) {
+        rsp_arg = &a;
+        break;
+      }
+    }
+    if (!rsp_arg)
+      return;
+
+    // 1. Collect positive rsp offsets that are written (not pure stack args)
+    std::set<int64_t> writtenPos;
+    for (const auto &bb : F) {
+      for (const auto &inst : bb) {
+        auto *st = llvm::dyn_cast<llvm::StoreInst>(&inst);
+        if (!st)
+          continue;
+        auto roff = RspOff(st->getPointerOperand());
+        if (!roff)
+          continue;
+        if (*roff >= 0x28) {
+          writtenPos.insert(*roff);
+          continue;
+        }
+        // 2. Hide pushed return address stores: *(uint64_t *)(rsp - N) = &sub_...
+        // immediately preceding a CallInst in the same block.
+        if (*roff < 0 && st->getValueOperand()->getType()->isIntegerTy(64)) {
+          const llvm::Value *v = st->getValueOperand();
+          if (auto *pi = llvm::dyn_cast<llvm::PtrToIntInst>(v))
+            v = pi->getOperand(0);
+          else if (auto *ce = llvm::dyn_cast<llvm::ConstantExpr>(v);
+                   ce && ce->getOpcode() == llvm::Instruction::PtrToInt)
+            v = ce->getOperand(0);
+          if (llvm::isa<llvm::GlobalValue>(v)) {
+            bool beforeCall = false;
+            const llvm::Instruction *nxt = st->getNextNode();
+            for (int steps = 0; nxt && steps < 4; ++steps, nxt = nxt->getNextNode()) {
+              if (llvm::isa<llvm::CallInst>(nxt)) {
+                beforeCall = true;
+                break;
+              }
+              if (llvm::isa<llvm::StoreInst>(nxt))
+                break;
+            }
+            if (beforeCall)
+              hidden_insts.insert(st);
+          }
+        }
+      }
+    }
+
+    // 3. Name Win64 stack-passed arguments at rsp + 0x28, +0x30, +0x38, ...
+    for (const auto &bb : F) {
+      for (const auto &inst : bb) {
+        auto *ld = llvm::dyn_cast<llvm::LoadInst>(&inst);
+        if (!ld)
+          continue;
+        auto roff = RspOff(ld->getPointerOperand());
+        if (!roff || *roff < 0x28 || ((*roff - 0x28) % 8) != 0)
+          continue;
+        if (writtenPos.count(*roff))
+          continue;
+        unsigned argIdx = static_cast<unsigned>(5 + (*roff - 0x28) / 8);
+        if (!rsp_stack_args.count(*roff)) {
+          std::string t = CType(ld->getType());
+          if (t.empty())
+            t = "uint64_t";
+          rsp_stack_args[*roff] = {t, "arg" + std::to_string(argIdx)};
+        }
+      }
+    }
+
+    // 4. Map PDB-declared struct locals / arrays on the rsp frame
+    if (types && entry_addr) {
+      for (const auto &v : types->appliedLocals(entry_addr)) {
+        const kraftwerk::service::RecordType *rec =
+            v.rec ? v.rec : types->recordForType(v.type, false);
+        if (!rec || rec->fields.empty() || rec->size == 0)
+          continue;
+        RspStruct rs;
+        rs.off = v.offset;
+        rs.elemSize = rec->size;
+        rs.totalSize = std::max<uint64_t>(v.size, rec->size);
+        rs.rec = rec;
+        rs.name = !v.var.empty() ? v.var : ("local_" + std::to_string(v.offset < 0 ? -v.offset : v.offset));
+        rsp_structs.push_back(std::move(rs));
+      }
+    }
+  }
 
   // Constant data address of a GlobalVariable (g_<addr> via metadata) or
   // constant integer/inttoptr pointer, for canary & inline-strcpy detection.
@@ -1889,7 +2048,46 @@ class Printer {
   //   ...
   //   __security_check_cookie(*(uint64_t *)(stack + slot) ^ (stack + frame));
   void FindStackCanary() {
-    if (flat || !stack_base)
+    if (flat)
+      return;
+    // Always hide named __security_check_cookie calls (even when stack_base is
+    // null because rsp is a parameter, or when the prologue store was folded).
+    bool sawNamedCheck = false;
+    for (const auto &bb : F) {
+      for (const auto &inst : bb) {
+        auto *cc = llvm::dyn_cast<llvm::CallInst>(&inst);
+        if (!cc || hidden_insts.count(cc) || !cc->use_empty())
+          continue;
+        const llvm::Function *callee = Callee(cc);
+        if (!callee)
+          continue;
+        llvm::StringRef n = callee->getName();
+        if (n == "__security_check_cookie" || n == "_security_check_cookie" ||
+            n.ends_with(".__security_check_cookie")) {
+          hidden_insts.insert(cc);
+          sawNamedCheck = true;
+        }
+      }
+    }
+    if (sawNamedCheck) {
+      // Hide MSVC default cookie prologue stores: *(uint64_t *)(...) = ... ^ 0x2b992ddfa232
+      for (const auto &inst : F.getEntryBlock()) {
+        auto *st = llvm::dyn_cast<llvm::StoreInst>(&inst);
+        if (!st || !st->getValueOperand()->getType()->isIntegerTy(64))
+          continue;
+        auto *xr = llvm::dyn_cast<llvm::BinaryOperator>(st->getValueOperand());
+        if (!xr || xr->getOpcode() != llvm::Instruction::Xor)
+          continue;
+        for (int side = 0; side < 2; ++side) {
+          if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(xr->getOperand(side));
+              ci && ci->getZExtValue() == 0x00002B992DDFA232ULL) {
+            hidden_insts.insert(st);
+            break;
+          }
+        }
+      }
+    }
+    if (!stack_base)
       return;
     for (auto &inst : F.getEntryBlock()) {
       auto *st = llvm::dyn_cast<llvm::StoreInst>(&inst);
@@ -4674,6 +4872,7 @@ std::string Printer::Print() {
   const bool multi = F.size() > 1;
   FindLocals();
   FindStackCanary();
+  FindRspCleanup();
   FindStackBufs();
   FindInlineStrcpy();
   // Kraftwerk: loops and their induction variables before folding (the
@@ -5748,6 +5947,9 @@ std::string Printer::Print() {
       if (t.empty())
         t = "UNSUPPORTED_TYPE";
       out << (k++ ? ", " : "") << t << (t.back() == '*' ? "" : " ") << names[&a];
+    }
+    for (const auto &[off, tn] : rsp_stack_args) {
+      out << (k++ ? ", " : "") << tn.first << (tn.first.back() == '*' ? "" : " ") << tn.second;
     }
     if (F.hasFnAttribute("kraftwerk.variadic"))  // Kraftwerk: SysV va_start save area
       out << (k ? ", ..." : "...");

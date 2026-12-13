@@ -328,6 +328,16 @@ export const api = {
   userTypes: () => req<UserTypes>('GET', '/api/types/user'),
   debugInfo: () => req<DebugInfo>('GET', '/api/debuginfo'),
   checkDebugFile: (path: string) => req<DebugCandidate>('GET', '/api/debuginfo?path=' + encodeURIComponent(path)),
+  uploadDebugFile: async (file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    const r = await fetch('/api/debug-info/upload', { method: 'POST', body: fd });
+    const data = await r.json().catch(() => null);
+    if (!r.ok)
+      throw new Error(data?.error ?? `upload failed: HTTP ${r.status} ${r.statusText}`);
+    if (!data) throw new Error('upload failed: no answer from the server');
+    return data as DebugCandidate;
+  },
   declineDebugInfo: () => req<DebugInfo>('POST', '/api/debuginfo/decline'),
   /** Loads in a server job; `onProgress` sees its phase until it is done. */
   loadDebugInfo: async (path?: string, force?: boolean,

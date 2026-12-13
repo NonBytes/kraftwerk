@@ -238,8 +238,10 @@ struct PruneStatePass
         undefize(ret, 0, liveAtReturn);
       } else if (auto call = dyn_cast<mach::CallOp>(op)) {
         unsigned first = call.getArgs().getBeginOperandIndex();
+        bool presRet = call->hasAttr("kraftwerk.preserves_ret");
         for (unsigned i = 0; i < n; ++i) {
-          if (info.calleeSaved[i] && i != arch->spIdx && i != arch->memIdx) {
+          if ((info.calleeSaved[i] || (presRet && info.returned[i])) &&
+              i != arch->spIdx && i != arch->memIdx) {
             call.getResult(i).replaceAllUsesWith(call.getArgs()[i]);
           } else if (info.calleeSavedLow64[i]) {
             SmallVector<mach::SliceOp, 4> lowSlices;
