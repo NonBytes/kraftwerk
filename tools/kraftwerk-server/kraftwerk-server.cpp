@@ -4359,6 +4359,26 @@ void addRoutes(httplib::Server &svr) {
     sendJson(res, std::move(arr));
   });
 
+  svr.Get("/api/crypto/functions", [](const httplib::Request &, httplib::Response &res) {
+    NEED_SESSION(s);
+    std::map<uint64_t, std::set<std::string>> fnTables;
+    for (auto &[addr, name] : service::scanCryptoTables(*s->image()))
+      for (const service::Xref &x : s->xrefsTo(addr))
+        if (x.function)
+          fnTables[x.function].insert(name);
+    json::Array arr;
+    for (auto &[fn, tnames] : fnTables) {
+      std::string fname = s->shownNameAt(fn);
+      if (fname.empty())
+        fname = "sub_" + llvm::utohexstr(fn, true);
+      json::Array ts;
+      for (const std::string &tn : tnames)
+        ts.push_back(tn);
+      arr.push_back(json::Object{{"addr", hex(fn)}, {"name", fname}, {"tables", std::move(ts)}});
+    }
+    sendJson(res, std::move(arr));
+  });
+
   svr.Post("/api/crypto/apply-types", [](const httplib::Request &, httplib::Response &res) {
     NEED_SESSION(s);
     auto libs = service::detectCryptoLibraries(*s->image());

@@ -380,6 +380,8 @@ export const api = {
     req<[Hex, string][]>('GET', `/api/crypto?filter=${encodeURIComponent(filter)}`),
   cryptoLibraries: () =>
     req<{ library: string; evidence: string[]; structs: string[] }[]>('GET', '/api/crypto/libraries'),
+  cryptoFunctions: () =>
+    req<{ addr: Hex; name: string; tables: string[] }[]>('GET', '/api/crypto/functions'),
   applyCryptoTypes: () =>
     req<{ ok: boolean; added: number }>('POST', '/api/crypto/apply-types', {}),
   annotations: () => req<{ names: Record<Hex, string>; comments: Record<Hex, string> }>('GET', '/api/annotations'),

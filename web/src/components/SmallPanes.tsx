@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, big, hex, type Xref } from '../api';
-import { navigate, setState, useStore, displayName, shownName } from '../store';
+import { goTo, navigate, setState, useStore, displayName, shownName } from '../store';
 import { showPane } from '../App';
 import { VirtualList } from './VirtualList';
 
@@ -49,12 +49,14 @@ export function CryptoPane() {
   const [filter, setFilter] = useState('');
   const [rows, setRows] = useState<[string, string][]>([]);
   const [libs, setLibs] = useState<{ library: string; evidence: string[]; structs: string[] }[]>([]);
+  const [fns, setFns] = useState<{ addr: string; name: string; tables: string[] }[]>([]);
   const [loadedMsg, setLoadedMsg] = useState('');
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
-    if (!session) { setLibs([]); setLoadedMsg(''); return; }
+    if (!session) { setLibs([]); setFns([]); setLoadedMsg(''); return; }
     api.cryptoLibraries().then(setLibs).catch(() => setLibs([]));
+    api.cryptoFunctions().then(setFns).catch(() => setFns([]));
   }, [session]);
 
   useEffect(() => {
@@ -85,6 +87,23 @@ export function CryptoPane() {
           </span>
           <button onClick={loadStructs} style={{ marginLeft: 'auto', fontSize: 11 }}>Load structs</button>
           {loadedMsg && <span style={{ color: 'var(--str)' }}>{loadedMsg}</span>}
+        </div>
+      )}
+      {fns.length > 0 && (
+        <div style={{ borderBottom: '1px solid var(--border)', maxHeight: 160, overflowY: 'auto' }} className="mono">
+          <div style={{ padding: '3px 8px', fontSize: 11, color: 'var(--fg-dim)' }}>
+            Crypto functions ({fns.length})
+          </div>
+          {fns.map((f) => (
+            <div key={f.addr} className="vrow frow" style={{ position: 'static' }}
+                 onClick={() => goTo(big(f.addr))} title={`${f.name} (${f.addr}) — ${f.tables.join(', ')}`}>
+              <span className="faddr">{f.addr.replace(/^0x/, '')}</span>
+              <span className="fname">{shownName(f.name)}</span>
+              <span style={{ color: 'var(--fg-dim)', fontSize: 11, marginLeft: 'auto', paddingRight: 6 }}>
+                {f.tables.join(', ')}
+              </span>
+            </div>
+          ))}
         </div>
       )}
       <div className="pane-body mono">
