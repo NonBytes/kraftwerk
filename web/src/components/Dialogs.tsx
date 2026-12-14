@@ -3,6 +3,7 @@ import { api, big, hex, type RecentFile } from '../api';
 import { SetTypeDialog, UserTypesDialog } from './TypeDialogs';
 import { DebugInfoDialog } from './DebugInfoDialog';
 import { DiscoverDialog } from './DiscoverDialog';
+import { SettingsDialog } from './SettingsDialog';
 import {
   clearLiftCache, comment, getState, loadSession, goTo, refreshFunctions, rename,
   setState, setStatus, useStore, displayName, pollNaming, renameVariable, shownName } from '../store';
@@ -484,6 +485,7 @@ export function Dialogs() {
     case 'loader': return <LoaderDialog />;
     case 'memoryDump': return <MemoryDumpDialog />;
     case 'agentSettings': return <AgentSettingsDialog />;
+    case 'settings': return <SettingsDialog />;
     case 'nameAll': return getState().session?.kind === 'js' ? <NameAllJsDialog /> : <NameAllDialog />;
     case 'nameAllDex': return <NameAllDexDialog />;
     case 'setType': return <SetTypeDialog addr={d.addr ?? getState().cursor ?? 0n} word={d.word} />;

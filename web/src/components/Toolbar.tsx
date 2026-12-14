@@ -216,6 +216,8 @@ export function Toolbar() {
           {THEMES.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
         </select>
       </label>
+      <button className="btn" onClick={() => setState({ dialog: { kind: 'settings' } })}
+              title="Appearance, fonts and Studio settings">Settings…</button>
     </div>
   );
 }

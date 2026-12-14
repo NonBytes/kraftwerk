@@ -14,7 +14,7 @@ import { loadModelSession } from './components/ModelPanes';
 
 export type ThemeName =
   | 'dark' | 'light' | 'solarized-dark' | 'solarized-light' | 'nord' | 'monokai' | 'classic'
-  | 'starfield' | 'cyberpunk' | 'softice';
+  | 'starfield' | 'cyberpunk' | 'softice' | 'lcars';
 
 export const THEMES: { id: ThemeName; label: string }[] = [
   { id: 'dark', label: 'Dark' },
@@ -27,7 +27,50 @@ export const THEMES: { id: ThemeName; label: string }[] = [
   { id: 'starfield', label: 'Starfield' },
   { id: 'cyberpunk', label: 'Cyberpunk' },
   { id: 'softice', label: 'SoftICE' },
+  { id: 'lcars', label: 'LCARS' },
 ];
+
+export interface UiSettings {
+  /** Empty string = theme default. */
+  codeFont: string;
+  codeFontSize: number;
+  /** Empty string = theme default. */
+  uiFont: string;
+  uiFontSize: number;
+}
+
+export const DEFAULT_UI_SETTINGS: UiSettings = {
+  codeFont: '',
+  codeFontSize: 12.5,
+  uiFont: '',
+  uiFontSize: 13,
+};
+
+function loadUiSettings(): UiSettings {
+  try {
+    const raw = localStorage.getItem('kw.settings');
+    if (raw) {
+      const p = JSON.parse(raw);
+      return {
+        codeFont: typeof p.codeFont === 'string' ? p.codeFont : '',
+        codeFontSize: typeof p.codeFontSize === 'number' && p.codeFontSize >= 8 && p.codeFontSize <= 32 ? p.codeFontSize : DEFAULT_UI_SETTINGS.codeFontSize,
+        uiFont: typeof p.uiFont === 'string' ? p.uiFont : '',
+        uiFontSize: typeof p.uiFontSize === 'number' && p.uiFontSize >= 9 && p.uiFontSize <= 24 ? p.uiFontSize : DEFAULT_UI_SETTINGS.uiFontSize,
+      };
+    }
+  } catch { /* ignore */ }
+  return { ...DEFAULT_UI_SETTINGS };
+}
+
+function writeUiSettingsCss(s: UiSettings) {
+  const root = document.documentElement.style;
+  if (s.codeFont.trim()) root.setProperty('--font-mono', s.codeFont.trim());
+  else root.removeProperty('--font-mono');
+  if (s.uiFont.trim()) root.setProperty('--font-ui', s.uiFont.trim());
+  else root.removeProperty('--font-ui');
+  root.setProperty('--font-size-code', `${s.codeFontSize}px`);
+  root.setProperty('--font-size-ui', `${s.uiFontSize}px`);
+}
 
 export interface ChatMessage {
   role: 'user' | 'assistant' | 'tool' | 'system';
@@ -107,6 +150,7 @@ export interface State {
   /** Functions marked in the functions pane (Ctrl/Shift-click), by address. */
   selectedFunctions: Set<string>;
   theme: ThemeName;
+  uiSettings: UiSettings;
   /** Show C++ names demangled in every view (remembered per browser). */
   demangle: boolean;
   /** The last CVE check (CVE pane), its evidence by instruction address and
@@ -137,7 +181,7 @@ export interface State {
   discovery: DiscoveryStatus | null;
   liftAll: LiftAllStatus | null;
   naming: NamingStatus | null;
-  dialog: null | { kind: 'open' | 'goto' | 'rename' | 'comment' | 'loader' | 'memoryDump' | 'agentSettings' | 'nameAll' | 'nameAllDex' | 'renameVar' | 'setType' | 'userTypes' | 'debugInfo' | 'discover'; addr?: bigint; word?: string };
+  dialog: null | { kind: 'open' | 'goto' | 'rename' | 'comment' | 'loader' | 'memoryDump' | 'agentSettings' | 'settings' | 'nameAll' | 'nameAllDex' | 'renameVar' | 'setType' | 'userTypes' | 'debugInfo' | 'discover'; addr?: bigint; word?: string };
   /** Bumped when the user types change (the Types pane searches again). */
   typesVersion: number;
 }
@@ -178,6 +222,7 @@ let state: State = {
   outputTab: 'c',
   selectedFunctions: new Set(),
   theme: savedTheme,
+  uiSettings: loadUiSettings(),
   demangle: savedDemangle,
   cve: null,
   cveMarks: new Map(),
@@ -232,6 +277,15 @@ export function applyTheme(t: ThemeName) {
   try { localStorage.setItem('kw.theme', t); } catch { /* ignore */ }
   setState({ theme: t });
 }
+
+export function applyUiSettings(patch: Partial<UiSettings>) {
+  const uiSettings: UiSettings = { ...state.uiSettings, ...patch };
+  writeUiSettingsCss(uiSettings);
+  try { localStorage.setItem('kw.settings', JSON.stringify(uiSettings)); } catch { /* ignore */ }
+  setState({ uiSettings });
+}
+
+writeUiSettingsCss(state.uiSettings);
 
 export function setLiftOptions(o: Partial<LiftOptions>) {
   const liftOptions = { ...state.liftOptions, ...o };

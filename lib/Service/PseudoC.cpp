@@ -2100,17 +2100,21 @@ class Printer {
       if (!xr || xr->getOpcode() != llvm::Instruction::Xor)
         continue;
       std::optional<int64_t> frameOff;
-      const llvm::LoadInst *cookieLd = nullptr;
+      bool hasCookieSrc = false;
       for (int side = 0; side < 2; ++side) {
         auto fo = IntOff(xr->getOperand(side));
-        auto *ld = llvm::dyn_cast<llvm::LoadInst>(xr->getOperand(1 - side));
-        if (fo && *fo < *slotOff && ld && ld->getType()->isIntegerTy(64)) {
+        const llvm::Value *other = xr->getOperand(1 - side);
+        auto *ld = llvm::dyn_cast<llvm::LoadInst>(other);
+        auto *ci = llvm::dyn_cast<llvm::ConstantInt>(other);
+        bool isCookie = (ld && ld->getType()->isIntegerTy(64)) ||
+                        (ci && ci->getZExtValue() == 0x00002B992DDFA232ULL);
+        if (fo && *fo < *slotOff && isCookie) {
           frameOff = *fo;
-          cookieLd = ld;
+          hasCookieSrc = true;
           break;
         }
       }
-      if (!frameOff || !cookieLd)
+      if (!frameOff || !hasCookieSrc)
         continue;
       // Verify every other access to slotOff is a load XORed with frameOff
       // and passed as the sole argument to a 1-arg check call.
@@ -4208,13 +4212,21 @@ Expr Printer::Compute(const llvm::Instruction *i) {
           return Cast("bool", Bin(Value(o), "&", {"1", kPrimary}, kBitAnd));
         }
         return Cast(CType(i->getType()), Value(o));
-      case Instruction::PtrToInt:
-        // Kraftwerk: a typed pointer parameter in integer arithmetic.
+      case Instruction::PtrToInt: {
+        // Kraftwerk: a typed pointer parameter, stack alloca, global, or
+        // function in integer arithmetic needs an explicit cast to compile as C.
         if (TypedPointerArg(o))
           return Cast("uintptr_t", Value(o));
         if (o->getType()->getPointerAddressSpace() != 0)  // Kraftwerk: a segment pointer's offset
           return Cast(CType(i->getType()), Value(o));
+        const llvm::Value *base = o->stripPointerCasts();
+        if (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(base))
+          base = gep->getPointerOperand()->stripPointerCasts();
+        if (llvm::isa<llvm::AllocaInst, llvm::GlobalVariable, llvm::Function>(base) ||
+            TypedPointerArg(base))
+          return Cast(w == 64 ? "uintptr_t" : CType(i->getType()), Value(o));
         return w == 64 ? Value(o) : Cast(CType(i->getType()), Value(o));
+      }
       case Instruction::IntToPtr:
         return w == 64 ? Value(o) : Cast(CType(i->getType()), Value(o));
       case Instruction::AddrSpaceCast: {

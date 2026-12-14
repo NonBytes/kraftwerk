@@ -10,7 +10,10 @@
   --comment: #6f8a6b; --label: #ffcb6b; --keyword: #c792ea; --type: #4ec9b0;
   --op: #82aaff; --func: #dcdcaa; --value: #9cdcfe; --punct: #a0a4ab;
   --danger: #f07178; --ok: #8bd49c; --warn: #e8a33d;
+  --font-ui: system-ui, -apple-system, 'Segoe UI', sans-serif;
   --font-mono: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', Menlo, Consolas, monospace;
+  --font-size-ui: 13px;
+  --font-size-code: 12.5px;
 }
 [data-theme='light'] {
   --bg: #ffffff; --bg2: #f4f5f7; --bg3: #e8eaee; --bg-input: #ffffff;
@@ -113,12 +116,27 @@
   --font-mono: 'Px437 IBM VGA 8x16', 'Perfect DOS VGA 437', 'Fixedsys Excelsior',
     'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
 }
+/* LCARS: Starfleet computer terminal — pure black canvas with golden orange,
+   peach, lavender and periwinkle pill controls and segmented bars (decor at
+   the end). */
+[data-theme='lcars'] {
+  --bg: #000000; --bg2: #0d0a12; --bg3: #1c1626; --bg-input: #08060c;
+  --fg: #ffcc99; --fg-dim: #9b88a8; --border: #6b4e7d; --accent: #ff9900;
+  --sel: #36224a; --cur: #1b1226; --hl: rgba(255, 153, 0, 0.24);
+  --addr: #99ccff; --bytes: #7c6b8a; --mnemonic: #9999ff; --jump: #cc6666;
+  --call: #cc99cc; --reg: #ddbb77; --num: #ffaa44; --str: #88cc99;
+  --comment: #857496; --label: #ffcc66; --keyword: #cc99cc; --type: #99ccff;
+  --op: #9999ff; --func: #ffaa44; --value: #ffcc99; --punct: #9b88a8;
+  --danger: #dd5555; --ok: #88cc99; --warn: #ff9900;
+}
 
 * { box-sizing: border-box; }
 html, body, #root { height: 100%; margin: 0; }
 body {
   background: var(--bg); color: var(--fg);
-  font: 13px/1.4 system-ui, -apple-system, 'Segoe UI', sans-serif;
+  font-family: var(--font-ui);
+  font-size: var(--font-size-ui);
+  line-height: 1.4;
   overflow: hidden;
 }
 button, input, select, textarea { font: inherit; color: inherit; }
@@ -221,7 +239,7 @@ input[type='checkbox'] { accent-color: var(--accent); }
 .navband-window { position: absolute; top: 0; bottom: 0; background: var(--hl); border: 1px solid var(--accent); pointer-events: none; }
 .navband-cursor { position: absolute; top: -1px; bottom: -1px; width: 2px; margin-left: -1px; background: var(--accent); pointer-events: none; }
 .empty { padding: 20px; color: var(--fg-dim); text-align: center; }
-.mono { font-family: var(--font-mono); font-size: 12.5px; }
+.mono { font-family: var(--font-mono); font-size: var(--font-size-code); }
 
 /* Virtual lists */
 .vlist { position: absolute; inset: 0; overflow: auto; }
@@ -361,7 +379,7 @@ input[type='checkbox'] { accent-color: var(--accent); }
 .cm-host { position: absolute; inset: 0; }
 .cm-host .cm-editor { height: 100%; background: var(--bg); color: var(--fg); }
 .cm-host .cm-editor.cm-focused { outline: none; }
-.cm-host .cm-scroller { font-family: var(--font-mono); font-size: 12.5px; line-height: 1.45; }
+.cm-host .cm-scroller { font-family: var(--font-mono); font-size: var(--font-size-code); line-height: 1.45; }
 .cm-host .cm-gutters { background: var(--bg2); color: var(--addr); border-right: 1px solid var(--border); }
 .cm-host .cm-activeLine { background: transparent; }
 .cm-host .cm-activeLineGutter { background: transparent; }
@@ -703,6 +721,100 @@ input[type='checkbox'] { accent-color: var(--accent); }
 [data-theme='softice'] .gnode.current { border-color: #ffff55; }
 [data-theme='softice'] .cm-host .cm-gutters { background: #000000; border-right: 1px solid var(--border); }
 
+/* LCARS */
+[data-theme='lcars'] {
+  --font-ui: 'Antonio', 'DIN Condensed', 'Arial Narrow', 'Segoe UI', system-ui, sans-serif;
+}
+[data-theme='lcars'] body {
+  letter-spacing: 0.03em;
+}
+[data-theme='lcars'] .toolbar {
+  background: #000000;
+  border-bottom: 4px solid transparent;
+  border-image: linear-gradient(
+    90deg,
+    #ff9900 0 18%,
+    #000000 18% calc(18% + 4px),
+    #cc99cc calc(18% + 4px) 42%,
+    #000000 42% calc(42% + 4px),
+    #9999ff calc(42% + 4px) 74%,
+    #000000 74% calc(74% + 4px),
+    #ffcc99 calc(74% + 4px) 100%
+  ) 1;
+}
+[data-theme='lcars'] .toolbar .brand {
+  background: #ff9900; color: #000000; font-weight: 700;
+  text-transform: uppercase; letter-spacing: 0.1em;
+  padding: 2px 12px 2px 14px; border-radius: 14px 4px 4px 14px;
+}
+[data-theme='lcars'] .toolbar .brand .brand-version { color: #1a1000; font-weight: 700; }
+[data-theme='lcars'] .splash-name { color: #ff9900; text-transform: uppercase; letter-spacing: 0.12em; }
+[data-theme='lcars'] .pane-header {
+  background: #08060c; color: #ffcc99;
+  text-transform: uppercase; letter-spacing: 0.09em; font-weight: 600;
+  border-left: 10px solid #cc99cc; border-bottom: 1px solid #3a2947;
+}
+[data-theme='lcars'] .xhead {
+  text-transform: uppercase; letter-spacing: 0.08em; color: #ff9900;
+}
+[data-theme='lcars'] .dockview-theme-kw .dv-tabs-container { background: #000000; gap: 3px; padding: 2px 4px; }
+[data-theme='lcars'] .dockview-theme-kw .dv-tab {
+  background: #1a1324; color: #cc99cc; border-radius: 999px;
+  text-transform: uppercase; letter-spacing: 0.07em; font-weight: 600;
+  margin: 2px 1px; padding: 0 12px;
+}
+[data-theme='lcars'] .dockview-theme-kw .dv-tab:hover { background: #2d2040; color: #ffcc99; }
+[data-theme='lcars'] .dockview-theme-kw .dv-tab.dv-active-tab {
+  background: #ff9900; color: #000000; box-shadow: none; font-weight: 700;
+}
+[data-theme='lcars'] .btn {
+  border-radius: 999px; background: #241a33; border-color: #9999ff; color: #ffcc99;
+  text-transform: uppercase; letter-spacing: 0.06em; font-weight: 600;
+}
+[data-theme='lcars'] .btn:hover { background: #9999ff; color: #000000; border-color: #9999ff; }
+[data-theme='lcars'] .btn.primary {
+  background: #ff9900; color: #000000; border-color: #ff9900; font-weight: 700;
+}
+[data-theme='lcars'] .btn.primary:hover { background: #ffbb55; border-color: #ffbb55; }
+[data-theme='lcars'] input,
+[data-theme='lcars'] select {
+  border-radius: 12px; border-color: #6b4e7d;
+}
+[data-theme='lcars'] input:focus,
+[data-theme='lcars'] select:focus { border-color: #ff9900; outline: none; }
+[data-theme='lcars'] .statusbar {
+  background: #000000; color: #ffcc99;
+  border-top: 3px solid transparent;
+  border-image: linear-gradient(
+    90deg,
+    #cc99cc 0 24%,
+    #000000 24% calc(24% + 4px),
+    #ff9900 calc(24% + 4px) 62%,
+    #000000 62% calc(62% + 4px),
+    #99ccff calc(62% + 4px) 100%
+  ) 1;
+}
+[data-theme='lcars'] .statusbar .addr-link { color: #99ccff; }
+[data-theme='lcars'] .gnode {
+  background: #0d0a12; border: 1px solid #6b4e7d; border-left: 8px solid #9999ff;
+  border-radius: 12px;
+}
+[data-theme='lcars'] .gnode .ghead { color: #99ccff; text-transform: uppercase; letter-spacing: 0.06em; }
+[data-theme='lcars'] .gnode.current {
+  border-color: #ff9900; border-left-color: #ff9900;
+  box-shadow: 0 0 0 1px #ff9900, 0 0 14px rgba(255, 153, 0, 0.25);
+}
+[data-theme='lcars'] .gnode.current .ghead { color: #ff9900; }
+[data-theme='lcars'] .modal,
+[data-theme='lcars'] .toolcard {
+  background: #0d0a12; border: 1px solid #6b4e7d; border-left: 12px solid #ff9900;
+  border-radius: 14px;
+}
+[data-theme='lcars'] .cm-host .cm-gutters { background: #08060c; border-right: 2px solid #3a2947; }
+[data-theme='lcars'] ::-webkit-scrollbar-track { background: #000000; }
+[data-theme='lcars'] ::-webkit-scrollbar-thumb { background: #cc99cc; border: 2px solid #000000; border-radius: 999px; }
+[data-theme='lcars'] ::-webkit-scrollbar-thumb:hover { background: #ff9900; }
+
 /* CVE markers (CveBubble.tsx): evidence of a CVE check next to instructions
    and lines of lifted code; a click shows the fix's diff. */
 .cve-bubble {
@@ -759,3 +871,19 @@ textarea.user-types { width: min(760px, 80vw); min-height: 280px; resize: vertic
 /* Opening a binary: a small box until the function list is in (does not
    block the panes). */
 .loading-box { position: fixed; top: 64px; left: 50%; transform: translateX(-50%); z-index: 900; display: flex; align-items: center; gap: 10px; padding: 10px 16px; background: var(--bg2); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35); font-size: 13px; pointer-events: none; }
+
+/* Settings dialog */
+.settings-section { display: flex; flex-direction: column; gap: 8px; padding-top: 6px; border-top: 1px solid var(--border); }
+.settings-section:first-of-type { border-top: none; padding-top: 0; }
+.settings-title { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--fg-dim); }
+.settings-row { display: flex; align-items: center; gap: 10px; }
+.settings-row > label { min-width: 115px; color: var(--fg-dim); }
+.settings-row > select,
+.settings-row > input[type='text'] { flex: 1; }
+.settings-row > input[type='range'] { flex: 1; accent-color: var(--accent); }
+.settings-val { min-width: 48px; text-align: right; font-family: var(--font-mono); font-size: 12px; color: var(--fg); }
+.settings-preview {
+  background: var(--bg); border: 1px solid var(--border); border-radius: 4px;
+  padding: 8px 10px; font-family: var(--font-mono); font-size: var(--font-size-code);
+  line-height: 1.45; white-space: pre; overflow-x: auto;
+}
