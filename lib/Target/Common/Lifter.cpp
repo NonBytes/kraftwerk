@@ -57,7 +57,9 @@ private:
   /// branch proven constant).
   void emitStub(uint64_t addr, Block *block);
   void addLeader(uint64_t addr, SmallVectorImpl<uint64_t> &work) {
-    if (leaders.insert(addr).second)
+    // An address so far only the untaken side of a decided branch is code
+    // once other control flow reaches it (`jne L; ...; jmp L`).
+    if (leaders.insert(addr).second || untakenOnly.erase(addr))
       work.push_back(addr);
   }
   LogicalResult emitBlock(uint64_t leader, Block *block);
@@ -78,6 +80,7 @@ private:
   std::set<uint64_t> noReturnCalls; // call instructions that end a block
   std::set<uint64_t> trapStubs;     // undecodable addresses
   std::set<uint64_t> skipped;       // not decoded (stub unless decoded later)
+  std::set<uint64_t> untakenOnly;   // leaders only as an untaken branch side
 };
 
 FrontEnd::Decoded FunctionLifter::decodeAt(uint64_t addr, InsnInfo &info,
@@ -210,7 +213,8 @@ LogicalResult FunctionLifter::discover(uint64_t entry) {
         // A proven branch (opaque predicate) has no other side at all; a
         // folded one keeps a stub there in case the decision is revoked.
         if (!opts.branchProven.count(addr) || opts.keepProvenStubs) {
-          leaders.insert(other);
+          if (leaders.insert(other).second)
+            untakenOnly.insert(other);
           skipped.insert(other);
           if (opts.info)
             opts.info->untaken[addr] = other;

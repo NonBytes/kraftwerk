@@ -1,0 +1,36 @@
+# Code-mutation idioms (test/Inputs/flag-push-ret.s):
+# - `call $+5` is a push of the return address, not a call (Lifter.cpp), so
+#   `call $+5; add [rsp], k; ret` is a jump to a constant target;
+# - pushfw/popfw (16-bit flag images) have semantics;
+# - an untaken branch side that other code then jumps to is decoded, not
+#   left a stub that revokes the decision (Common/Lifter.cpp untakenOnly);
+# - a `ret` after a decided branch whose dead side leaves the stack
+#   unbalanced is still a return (Resolve.cpp stackOffsets skips dead edges).
+# RUN: clang -c %S/../Inputs/flag-push-ret.s -o %t.o
+# RUN: ld.lld -static -e 0 %t.o -o %t
+
+# RUN: kraftwerk-lift %t --func=getpc --resolve --resolve-stats --abi=sysv --emit=llvm 2>&1 >/dev/null | FileCheck %s --check-prefix=GETPCSTATS
+# GETPCSTATS: getpc: {{.*}} 1 constant targets, {{.*}} 0 unresolved jumps
+# RUN: kraftwerk-lift %t --func=getpc --resolve --abi=sysv --emit=llvm | FileCheck %s --check-prefix=GETPC
+# GETPC: define {{.*}}@getpc(
+# GETPC-NOT: call
+# GETPC: add i64 %{{.*}}, %{{.*}}
+# GETPC-NOT: jump_indirect
+
+# RUN: kraftwerk-lift %t --survey --resolve --func=flagwrap | FileCheck %s --check-prefix=SURVEY
+# SURVEY: functions: 1 {{.*}} lifted without gaps: 1
+# SURVEY: 1 constant branches (0 revoked);{{.*}} 0 unresolved
+# RUN: kraftwerk-lift %t --func=flagwrap --resolve --abi=sysv --emit=llvm | FileCheck %s --check-prefix=WRAP
+# WRAP: define {{.*}}@flagwrap(
+# WRAP-NOT: br i1
+# WRAP: sub i32
+# WRAP-NOT: jump_indirect
+
+# RUN: kraftwerk-difftest %t --abi=sysv --resolve --trials=100 --func=getpc --func=flagwrap | FileCheck %s --check-prefix=DIFF
+# DIFF: PASS getpc
+# DIFF: PASS flagwrap
+
+# The 16-bit forms against Unicorn.
+# RUN: kraftwerk-difftest --forms --filter=pushf %t | FileCheck %s --check-prefix=FORMS
+# RUN: kraftwerk-difftest --forms --filter=popf %t | FileCheck %s --check-prefix=FORMS
+# FORMS: encodings tested, 0 failed

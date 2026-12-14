@@ -1,0 +1,11 @@
+# APIs of the emulated Windows environment (lib/Emu/WinEnvironment.cpp)
+# that return data: test/Inputs/winapi.c calls them from a loader stub and
+# passes a mask of failed checks to the unknown import KraftwerkTestResult,
+# where the emulation stops (0: every check passed).
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,start -fno-asynchronous-unwind-tables -fno-stack-protector -fno-builtin -ffreestanding %S/../Inputs/winapi.c -o %t.elf
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.exe --imports KERNEL32.dll:LoadLibraryA,GetProcAddress,LocalAlloc,LocalFree,GetThreadLocale,SetThreadLocale,GetLocaleInfoW,GetVersionExA,GetVersion,GetWindowsDirectoryA,GetSystemDirectoryW,GetTempPathW,GetSystemInfo,CompareStringW,lstrcmpiA,GetFullPathNameW,CreateEventA,WaitForSingleObject,RtlAddFunctionTable,KraftwerkTestResult
+# RUN: not kraftwerk-lift %t.exe --emulate-loader --emulate-log --list-functions 2>&1 | FileCheck %s
+# CHECK: api: oleaut32.dll!SysReAllocStringLen(5)
+# CHECK: api: shfolder.dll!SHGetFolderPathW
+# CHECK: api: KERNEL32.dll!KraftwerkTestResult(0x0,
+# CHECK: loader: unknown API KERNEL32.dll!KraftwerkTestResult

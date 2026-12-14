@@ -423,7 +423,46 @@ void WinEnvironment::api(uint64_t addr) {
       {"GetConsoleCP", 437},
       {"GetConsoleOutputCP", 437},
       {"SetErrorMode", 0},
-      {"GetUserDefaultLCID", 0x409},
+      {"GetUserDefaultLCID", 0x409}, // en-US
+      {"GetSystemDefaultLCID", 0x409},
+      {"GetThreadLocale", 0x409},
+      {"GetUserDefaultLangID", 0x409},
+      {"GetSystemDefaultLangID", 0x409},
+      {"GetUserDefaultUILanguage", 0x409},
+      {"GetSystemDefaultUILanguage", 0x409},
+      {"SetThreadLocale", 1},
+      {"GetLocaleInfoA", 0}, // fails: callers fall back to defaults
+      {"GetLocaleInfoW", 0},
+      // Not found / not available: callers take their fallback paths.
+      {"GetVolumeInformationA", 0},
+      {"GetVolumeInformationW", 0},
+      {"GetComputerNameA", 0},
+      {"GetComputerNameW", 0},
+      {"GetUserNameA", 0},
+      {"GetUserNameW", 0},
+      {"RegOpenKeyExA", 2}, // ERROR_FILE_NOT_FOUND
+      {"RegOpenKeyExW", 2},
+      {"RegOpenKeyA", 2},
+      {"RegOpenKeyW", 2},
+      {"RegQueryValueExA", 2},
+      {"RegQueryValueExW", 2},
+      {"RegCloseKey", 0},
+      // Unwind data is not used here.
+      {"RtlAddFunctionTable", 1},
+      {"RtlDeleteFunctionTable", 1},
+      // Synchronization objects in a single-threaded run: fake handles, and
+      // waits that are satisfied at once.
+      {"CreateEventA", 0x200},
+      {"CreateEventW", 0x200},
+      {"CreateMutexA", 0x204},
+      {"CreateMutexW", 0x204},
+      {"SetEvent", 1},
+      {"ResetEvent", 1},
+      {"ReleaseMutex", 1},
+      {"WaitForSingleObject", 0}, // WAIT_OBJECT_0
+      {"WaitForSingleObjectEx", 0},
+      // A 1920x1080 screen; other metrics 0.
+      {"GetSystemMetrics", ~1ull},
       {"IsValidLocale", 1},
       {"EncodePointer", ~0ull}, // replaced by the argument below
       {"DecodePointer", ~0ull},
@@ -435,6 +474,8 @@ void WinEnvironment::api(uint64_t addr) {
   };
   if (auto c = constants.find(fn.str()); c != constants.end()) {
     ret = c->second == ~0ull ? a1 : c->second;
+    if (c->second == ~1ull) // GetSystemMetrics(SM_CXSCREEN / SM_CYSCREEN)
+      ret = a1 == 0 ? 1920 : a1 == 1 ? 1080 : 0;
     apiLog.push_back(log);
     setReg(UC_X86_REG_RAX, ret);
     return;
@@ -590,6 +631,188 @@ void WinEnvironment::api(uint64_t addr) {
   } else if (fn == "IsDebuggerPresent" || fn == "GetLastError" ||
              fn == "SetLastError" || fn == "Sleep") {
     ret = 0;
+  } else if (fn == "GetWindowsDirectoryA" || fn == "GetWindowsDirectoryW" ||
+             fn == "GetSystemDirectoryA" || fn == "GetSystemDirectoryW" ||
+             fn == "GetSystemWindowsDirectoryA" ||
+             fn == "GetSystemWindowsDirectoryW" || fn == "GetTempPathA" ||
+             fn == "GetTempPathW") {
+    // (buffer, size) for the directories, (size, buffer) for GetTempPath:
+    // the length without the NUL, or the size needed with it.
+    bool wide = fn.ends_with("W");
+    bool temp = fn.starts_with("GetTempPath");
+    uint64_t buf = temp ? a2 : a1, cap = temp ? a1 : a2;
+    std::string path = temp ? "C:\\Temp\\"
+                       : fn.starts_with("GetSystemDirectory")
+                           ? "C:\\Windows\\System32"
+                           : "C:\\Windows";
+    if (cap <= path.size() || !buf) {
+      ret = path.size() + 1;
+    } else {
+      for (uint64_t i = 0; i <= path.size(); ++i) {
+        uint16_t c = i < path.size() ? uint8_t(path[i]) : 0;
+        uc_mem_write(uc, buf + i * (wide ? 2 : 1), &c, wide ? 2 : 1);
+      }
+      ret = path.size();
+    }
+  } else if (fn == "SysAllocStringLen" || fn == "SysReAllocStringLen" ||
+             fn == "SysAllocString" || fn == "SysReAllocString") {
+    // BSTR: a 32-bit byte length, the UTF-16 text, a NUL; the pointer is
+    // to the text. The Re* forms store the new string through a1.
+    bool re = fn.starts_with("SysRe");
+    uint64_t src = re ? a2 : a1;
+    uint64_t len = fn.ends_with("Len") ? (re ? a3 : a2) : 0;
+    if (!fn.ends_with("Len") && src) // NUL-terminated
+      for (uint16_t c = 1; c && len < 0x100000; ++len)
+        if (uc_mem_read(uc, src + len * 2, &c, 2) != UC_ERR_OK || !c)
+          break;
+    uint64_t at = heapAlloc(4 + len * 2 + 2);
+    if (!at) {
+      stop("heap exhausted");
+      return;
+    }
+    uint32_t bytes = uint32_t(len * 2);
+    uc_mem_write(uc, at, &bytes, 4);
+    if (src && len) {
+      std::vector<uint8_t> tmp(len * 2);
+      uc_mem_read(uc, src, tmp.data(), tmp.size());
+      uc_mem_write(uc, at + 4, tmp.data(), tmp.size());
+    }
+    uc_mem_write(uc, at + 4 + len * 2, "\0\0", 2);
+    if (re) {
+      if (a1)
+        write64(a1, at + 4);
+      ret = 1;
+    } else {
+      ret = at + 4;
+    }
+    log += formatv("({0}) = {1:x}", len, at + 4).str();
+  } else if (fn == "CompareStringA" || fn == "CompareStringW" ||
+             fn == "lstrcmpA" || fn == "lstrcmpW" || fn == "lstrcmpiA" ||
+             fn == "lstrcmpiW") {
+    // CompareString(lcid, flags, s1, n1, s2, n2) gives CSTR_LESS_THAN (1),
+    // CSTR_EQUAL (2) or CSTR_GREATER_THAN (3); lstrcmp(s1, s2) gives <0, 0
+    // or >0. Ordinal on ASCII case folding (NORM_IGNORECASE = 1).
+    bool cs = fn.starts_with("CompareString");
+    bool wide = fn.ends_with("W");
+    uint64_t s1 = cs ? a3 : a1, s2 = cs ? 0 : a2;
+    int64_t n1 = cs ? int32_t(a4) : -1, n2 = -1;
+    if (cs) {
+      uint64_t sp = reg(UC_X86_REG_RSP), v = 0;
+      uc_mem_read(uc, sp + 0x28, &s2, 8);
+      uc_mem_read(uc, sp + 0x30, &v, 8);
+      n2 = int32_t(v);
+    }
+    bool fold = cs ? (a2 & 1) : fn.contains("cmpi");
+    auto text = [&](uint64_t p, int64_t n) {
+      std::u16string out;
+      for (int64_t i = 0; (n < 0 || i < n) && i < 0x10000; ++i) {
+        uint16_t c = 0;
+        if (uc_mem_read(uc, p + i * (wide ? 2 : 1), &c, wide ? 2 : 1) !=
+            UC_ERR_OK)
+          break;
+        if (n < 0 && !c)
+          break;
+        if (fold && c >= 'A' && c <= 'Z')
+          c += 'a' - 'A';
+        out.push_back(char16_t(c));
+      }
+      return out;
+    };
+    int c = text(s1, n1).compare(text(s2, n2));
+    ret = cs ? (c < 0 ? 1 : c == 0 ? 2 : 3) : uint64_t(int64_t(c < 0 ? -1 : c > 0));
+  } else if (fn == "GetFullPathNameA" || fn == "GetFullPathNameW") {
+    // (name, size, buffer, filePart): relative names are under C:\.
+    bool wide = fn.ends_with("W");
+    std::vector<uint16_t> path;
+    for (uint64_t i = 0; a1 && i < 0x8000; ++i) {
+      uint16_t c = 0;
+      if (uc_mem_read(uc, a1 + i * (wide ? 2 : 1), &c, wide ? 2 : 1) !=
+              UC_ERR_OK ||
+          !c)
+        break;
+      path.push_back(c);
+    }
+    if (path.size() < 2 || path[1] != ':')
+      path.insert(path.begin(), {'C', ':', '\\'});
+    if (a2 <= path.size() || !a3) {
+      ret = path.size() + 1;
+    } else {
+      size_t part = 0;
+      for (size_t i = 0; i < path.size(); ++i)
+        if (path[i] == '\\' || path[i] == '/')
+          part = i + 1;
+      path.push_back(0);
+      for (size_t i = 0; i < path.size(); ++i)
+        uc_mem_write(uc, a3 + i * (wide ? 2 : 1), &path[i], wide ? 2 : 1);
+      if (a4)
+        write64(a4, a3 + part * (wide ? 2 : 1));
+      ret = path.size() - 1;
+    }
+  } else if (fn == "CharLowerBuffA" || fn == "CharLowerBuffW" ||
+             fn == "CharUpperBuffA" || fn == "CharUpperBuffW") {
+    // (text, length) in place, ASCII only; returns the length.
+    bool wide = fn.ends_with("W"), lower = fn.starts_with("CharLower");
+    for (uint64_t i = 0; i < uint32_t(a2); ++i) {
+      uint16_t c = 0;
+      uint64_t at = a1 + i * (wide ? 2 : 1);
+      if (uc_mem_read(uc, at, &c, wide ? 2 : 1) != UC_ERR_OK)
+        break;
+      if (lower && c >= 'A' && c <= 'Z')
+        c += 'a' - 'A';
+      else if (!lower && c >= 'a' && c <= 'z')
+        c -= 'a' - 'A';
+      uc_mem_write(uc, at, &c, wide ? 2 : 1);
+    }
+    ret = uint32_t(a2);
+  } else if (fn == "SHGetFolderPathA" || fn == "SHGetFolderPathW") {
+    // (hwnd, csidl, token, flags, path[MAX_PATH]): one folder for all.
+    bool wide = fn.ends_with("W");
+    uint64_t dst = 0;
+    uc_mem_read(uc, reg(UC_X86_REG_RSP) + 0x28, &dst, 8);
+    std::string path = "C:\\ProgramData";
+    for (size_t i = 0; dst && i <= path.size(); ++i) {
+      uint16_t c = i < path.size() ? uint8_t(path[i]) : 0;
+      uc_mem_write(uc, dst + i * (wide ? 2 : 1), &c, wide ? 2 : 1);
+    }
+    ret = 0; // S_OK
+  } else if (fn == "VariantInit" || fn == "VariantClear") {
+    if (a1) // vt = VT_EMPTY
+      uc_mem_write(uc, a1, "\0\0", 2);
+    ret = 0; // S_OK
+  } else if (fn == "SysFreeString") {
+    ret = 0;
+  } else if (fn == "SysStringLen" || fn == "SysStringByteLen") {
+    uint32_t bytes = 0;
+    if (a1)
+      uc_mem_read(uc, a1 - 4, &bytes, 4);
+    ret = fn == "SysStringLen" ? bytes / 2 : bytes;
+  } else if (fn == "GetSystemInfo" || fn == "GetNativeSystemInfo") {
+    // SYSTEM_INFO: one AMD64 processor, 4 KiB pages, 64 KiB granularity.
+    uint8_t si[48] = {};
+    auto put = [&](unsigned off, uint64_t v, unsigned n) {
+      std::memcpy(si + off, &v, n);
+    };
+    put(0, 9, 2);                 // PROCESSOR_ARCHITECTURE_AMD64
+    put(4, 0x1000, 4);            // dwPageSize
+    put(8, 0x10000, 8);           // lpMinimumApplicationAddress
+    put(16, 0x7FFFFFFEFFFFull, 8); // lpMaximumApplicationAddress
+    put(24, 1, 8);                // dwActiveProcessorMask
+    put(32, 1, 4);                // dwNumberOfProcessors
+    put(36, 8664, 4);             // PROCESSOR_AMD_X8664
+    put(40, 0x10000, 4);          // dwAllocationGranularity
+    put(44, 6, 2);                // wProcessorLevel
+    if (a1)
+      uc_mem_write(uc, a1, si, sizeof(si));
+  } else if (fn == "GetVersionExA" || fn == "GetVersionExW" ||
+             fn == "RtlGetVersion") {
+    // OSVERSIONINFO: Windows 10 build 19045, VER_PLATFORM_WIN32_NT.
+    if (a1) {
+      const uint32_t v[4] = {10, 0, 19045, 2};
+      uc_mem_write(uc, a1 + 4, v, sizeof(v));
+    }
+    ret = fn == "RtlGetVersion" ? 0 : 1;
+  } else if (fn == "GetVersion") {
+    ret = (19045u << 16) | 10;
   } else if (fn == "CheckRemoteDebuggerPresent") {
     if (a2)
       uc_mem_write(uc, a2, "\0\0\0\0", 4);
@@ -631,6 +854,17 @@ void WinEnvironment::api(uint64_t addr) {
     }
     ret = at;
     log += formatv("({0:x}) = {1:x}", size, at).str();
+  } else if (fn == "LocalAlloc" || fn == "GlobalAlloc") {
+    // (flags, size): fixed memory; the heap is fresh, so already zeroed.
+    uint64_t at = heapAlloc(a2);
+    if (!at) {
+      stop("heap exhausted");
+      return;
+    }
+    ret = at;
+    log += formatv("({0:x}) = {1:x}", a2, at).str();
+  } else if (fn == "LocalFree" || fn == "GlobalFree") {
+    ret = 0; // NULL: freed
   } else if (fn == "HeapFree" || fn == "HeapDestroy") {
     ret = 1;
   } else if (fn == "HeapSize") {

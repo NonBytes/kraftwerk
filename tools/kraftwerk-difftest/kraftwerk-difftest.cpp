@@ -1484,6 +1484,12 @@ std::vector<Form> buildForms() {
     f.push_back({ZYDIS_MNEMONIC_POPFQ, "", 64, 0, Form::None, {}, false,
                  {0x68, uint8_t(img), uint8_t(img >> 8), uint8_t(img >> 16),
                   uint8_t(img >> 24), 0x9D}});
+  // pushfw (66 9C) and popfw (66 9D) after a 16-bit push imm16 (66 68).
+  f.push_back({ZYDIS_MNEMONIC_PUSHF, "", 16, 0, Form::None, {}, false,
+               {0x66, 0x9C, 0x48, 0x8D, 0x64, 0x24, 0x02}});
+  for (uint32_t img : {0x0u, 0x8D5u, 0x841u, 0x094u, 0x202u})
+    f.push_back({ZYDIS_MNEMONIC_POPF, "", 16, 0, Form::None, {}, false,
+                 {0x66, 0x68, uint8_t(img), uint8_t(img >> 8), 0x66, 0x9D}});
   for (ZydisMnemonic m :
        {ZYDIS_MNEMONIC_CBW, ZYDIS_MNEMONIC_CWDE, ZYDIS_MNEMONIC_CDQE,
         ZYDIS_MNEMONIC_CWD, ZYDIS_MNEMONIC_CDQ, ZYDIS_MNEMONIC_CQO,

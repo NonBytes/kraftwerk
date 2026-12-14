@@ -120,6 +120,14 @@ std::optional<std::set<int64_t>> stackOffsets(Value v, unsigned spIdx,
       auto br = dyn_cast<BranchOpInterface>((*it)->getTerminator());
       if (!br)
         return std::nullopt;
+      // The scratch lift keeps decided branches (blocks keep their
+      // addresses): an edge a constant condition never takes adds nothing.
+      if (auto cbr = dyn_cast<cf::CondBranchOp>(br.getOperation())) {
+        APInt c;
+        if (matchPattern(cbr.getCondition(), m_ConstantInt(&c)) &&
+            it.getSuccessorIndex() != (c.isZero() ? 1u : 0u))
+          continue;
+      }
       Value in = br.getSuccessorOperands(it.getSuccessorIndex())[arg.getArgNumber()];
       if (!in)
         return std::nullopt;

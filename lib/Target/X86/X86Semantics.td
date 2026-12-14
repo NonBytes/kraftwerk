@@ -73,6 +73,21 @@ def : Sem<["popfq"],
            (set (flag CF), (testbit $v, 0)), (set (flag PF), (testbit $v, 2)),
            (set (flag AF), (testbit $v, 4)), (set (flag ZF), (testbit $v, 6)),
            (set (flag SF), (testbit $v, 7)), (set (flag OF), (testbit $v, 11))]>;
+// pushfw/popfw (66 9C / 66 9D): the low 16 bits of the same image.
+def : Sem<["pushf"],
+          [(push (or (cst 0x202, 16),
+                 (or (zext 16, (flag CF)),
+                 (or (shl (zext 16, (flag PF)), 2),
+                 (or (shl (zext 16, (flag AF)), 4),
+                 (or (shl (zext 16, (flag ZF)), 6),
+                 (or (shl (zext 16, (flag SF)), 7),
+                     (shl (zext 16, (flag OF)), 11))))))))]>;
+def : Sem<["popf"],
+          [(bind $v, (load 16, (gpr RSP))),
+           (set (gpr RSP), (add (gpr RSP), 2)),
+           (set (flag CF), (testbit $v, 0)), (set (flag PF), (testbit $v, 2)),
+           (set (flag AF), (testbit $v, 4)), (set (flag ZF), (testbit $v, 6)),
+           (set (flag SF), (testbit $v, 7)), (set (flag OF), (testbit $v, 11))]>;
 def : Sem<["lahf"],
           [(bind $ah, (or (cst 0x02, 8),
                       (or (zext 8, (flag CF)),

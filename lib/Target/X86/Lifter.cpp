@@ -258,6 +258,12 @@ common::FrontEnd::Decoded X86FrontEnd::decode(uint64_t addr,
   info.isCall = in.insn.meta.category == ZYDIS_CATEGORY_CALL;
   if (auto c = in.callTarget())
     info.target = c;
+  // `call $+5` pushes the address of the next instruction and falls through
+  // to it (see lift): no call, and no function starts there.
+  if (info.isCall && info.target && *info.target == in.next()) {
+    info.isCall = false;
+    info.target.reset();
+  }
   info.ownBlock = in.isRepString();
   if (!keep)
     return Decoded::Ok;
@@ -314,13 +320,15 @@ common::FrontEnd::Status X86FrontEnd::lift(common::LiftContext &ctx,
     return emitRepString(ctx, in, state, sb, err);
   sb.begin(addr, in.insn, in.ops, loc);
   bool sysInt = in.insn.mnemonic == ZYDIS_MNEMONIC_INT && !in.isFastFail();
-  // i386 PIC: `call __x86.get_pc_thunk.REG` (mov REG, [esp]; ret) is
-  // REG = the return address; the pushed slot below esp is dead after it.
-  if (mode32 && in.insn.mnemonic == ZYDIS_MNEMONIC_CALL &&
+  // `call $+5`: a push of the return address, not a call (i386 PIC's
+  // `call $+5; pop REG`; obfuscators' `call $+5; add [rsp], K; ret`, a jump
+  // to a computed address).
+  if (in.insn.mnemonic == ZYDIS_MNEMONIC_CALL &&
       in.ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
       in.ops[0].imm.is_relative) {
-    uint64_t t = uint32_t(in.next() + in.ops[0].imm.value.u);
-    // `call $+5; pop REG`: a push of the return address, not a call.
+    uint64_t t = in.next() + in.ops[0].imm.value.u;
+    if (mode32)
+      t = uint32_t(t);
     if (t == in.next()) {
       sb.push(sb.nextPc());
       if (failed(sb.finish())) {
@@ -332,6 +340,13 @@ common::FrontEnd::Status X86FrontEnd::lift(common::LiftContext &ctx,
       flat.assign(out.begin(), out.end());
       return Status::Ok;
     }
+  }
+  // i386 PIC: `call __x86.get_pc_thunk.REG` (mov REG, [esp]; ret) is
+  // REG = the return address; the pushed slot below esp is dead after it.
+  if (mode32 && in.insn.mnemonic == ZYDIS_MNEMONIC_CALL &&
+      in.ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+      in.ops[0].imm.is_relative) {
+    uint64_t t = uint32_t(in.next() + in.ops[0].imm.value.u);
     ArrayRef<uint8_t> tb = img->bytesAt(t);
     if (tb.size() >= 4 && tb[0] == 0x8B && (tb[1] & 0xC7) == 0x04 &&
         tb[2] == 0x24 && tb[3] == 0xC3) {
