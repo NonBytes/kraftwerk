@@ -679,16 +679,26 @@ to load it. An explicit request by the user through the agent is fine.
   range (`entryRange`). `DebugImport::inputs` records the .dwo/.dwp
   places with their stamps; a cached import is used only while they are
   the same (a .dwo or .dwp added later is read).
-- **Downloads (opt-in).** Only with `--symbol-server=URL` (PDB:
-  `URL/name.pdb/KEY/name.pdb`) or `--debuginfod=URL` (`env`:
-  `DEBUGINFOD_URLS`; `URL/buildid/ID/debuginfo`), into `--download-dir`
-  (default `~/.cache/kraftwerk/debug`) in the symsrv and `.build-id`
-  layouts, which the locator then searches (`debugDownloads`,
-  `Session::downloadDebugInfo`). The file is fetched to `.part`, checked
+- **Downloads (only when the user asks).** PDBs from `--symbol-server=URL`
+  (`URL/name.pdb/KEY/name.pdb`, then `name.pd_`), by default from
+  Microsoft's public symbol server (`Session::kMicrosoftSymbolServer`,
+  https://msdl.microsoft.com/download/symbols; `--symbol-server=none`
+  turns PDB downloads off); DWARF only with `--debuginfod=URL` (`env`:
+  `DEBUGINFOD_URLS`; `URL/buildid/ID/debuginfo`). Stored in the download
+  cache, `--download-dir` (default `~/.cache/kraftwerk/debug`, i.e.
+  `$XDG_CACHE_HOME/kraftwerk/debug`), in the symsrv and `.build-id`
+  layouts. The locator searches the cache on every open (the default
+  cache counts as a system path, so not with `--no-system-debug-paths`;
+  then the downloaded file is loaded by its path), so a file is
+  downloaded once per machine (`debugDownloads`,
+  `Session::downloadDebugInfo`). Redirects are followed (the Microsoft
+  server answers with one to its blob store; curl gets `-L`). The file is fetched to `.part`, checked
   against the binary (GUID/age, build id) and only then kept and loaded.
   The HTTP client is the server's (httplib; curl for https in builds
   without OpenSSL), passed in as `DebugOptions::fetch`. Triggered only on
-  request: Studio's Download button (the dialog lists the URLs),
+  request: Studio's "Download from Microsoft symbol server" button (the
+  dialog says what is sent and where the cache is: `downloadServers`,
+  `cacheDir` in `/api/debuginfo`; the URLs in the button's tooltip),
   `POST /api/debuginfo/download` (the load job), and the agent tool
   `download_debug_info`, which needs `user_asked`. `debug_info` lists
   "can download: URL". Not done: compressed `.pd_` (CAB) files from

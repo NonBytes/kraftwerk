@@ -45,6 +45,9 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include "httplib.h"
+
+#include <set>
+
 #ifdef _WIN32
 #undef pascal
 #undef small
@@ -162,7 +165,8 @@ static llvm::cl::opt<bool> noSystemDebugPaths(
 static llvm::cl::list<std::string> symbolServers(
     "symbol-server",
     llvm::cl::desc("download missing PDBs from this symbol server URL when asked "
-                   "(opt-in; repeatable)"));
+                   "(repeatable; default: Microsoft's public symbol server; "
+                   "'none': no PDB downloads)"));
 static llvm::cl::list<std::string> debuginfodServers(
     "debuginfod",
     llvm::cl::desc("download missing DWARF by build id from this debuginfod URL when "
@@ -653,14 +657,24 @@ json::Value debugInfoJson(Session &s) {
       o["uuid"] = loc.uuid;
   }
   o["identity"] = loc.identity();
-  // Where the missing file can be downloaded from (opt-in servers).
+  // Where the missing file can be downloaded from (only when the user
+  // asks), the servers by name, and the cache it is kept in.
   if (s.debugState() != "loaded") {
-    json::Array dl;
-    for (const DebugDownload &d : s.debugDownloads())
+    json::Array dl, servers;
+    std::set<std::string> seen;
+    for (const DebugDownload &d : s.debugDownloads()) {
       dl.push_back(d.url);
-    if (!dl.empty())
+      std::string name = Session::debugServerName(d.url);
+      if (seen.insert(name).second)
+        servers.push_back(name);
+    }
+    if (!dl.empty()) {
       o["downloads"] = std::move(dl);
+      o["downloadServers"] = std::move(servers);
+    }
   }
+  if (std::string dir = Session::debugOptions().downloadDir; !dir.empty())
+    o["cacheDir"] = dir;
   if (std::string e = s.debugError(); !e.empty())
     o["error"] = e;
   if (auto imp = s.debugImport()) {
@@ -1133,7 +1147,7 @@ bool runCurlRequest(
     const std::string &acceptHeader, int connectTimeoutSec, int maxTimeSec,
     const std::function<bool(const char *, size_t)> &onChunk,
     const std::function<bool()> &isCancelled, int &httpStatus,
-    std::string &bodyOut, std::string &error) {
+    std::string &bodyOut, std::string &error, bool followRedirects = false) {
   httpStatus = 0;
   auto curl = llvm::sys::findProgramByName("curl");
   if (!curl) {
@@ -1187,6 +1201,13 @@ bool runCurlRequest(
       "-D",
       hdrFile.path,
   };
+  if (followRedirects) {
+    // Symbol servers answer with a redirect to their blob store; the
+    // status kept is the last response's.
+    argv.push_back("-L");
+    argv.push_back("--max-redirs");
+    argv.push_back("5");
+  }
   if (!acceptHeader.empty()) {
     argv.push_back("-H");
     argv.push_back("Accept: " + acceptHeader);
@@ -5991,7 +6012,8 @@ bool fetchToFile(const std::string &url, const std::string &path, DebugProgress 
   if (isHttpsOrigin(ep.origin)) {
     std::string body;
     if (!runCurlRequest(url, "GET", "", nullptr, "*/*", 10, 3600, onChunk,
-                        [&] { return progress && progress->cancelled(); }, status, body, error))
+                        [&] { return progress && progress->cancelled(); }, status, body, error,
+                        /*followRedirects=*/true))
       return false;
   } else
 #endif
@@ -6154,8 +6176,21 @@ int main(int argc, char **argv) {
     d.locate.debugDirs.assign(debugDirs.begin(), debugDirs.end());
     d.locate.symbolStores.assign(symbolStores.begin(), symbolStores.end());
     d.locate.systemPaths = !noSystemDebugPaths;
-    // Downloads: only from servers named on the command line.
-    d.symbolServers.assign(symbolServers.begin(), symbolServers.end());
+    // Downloads happen only when the user asks (Studio's Download button,
+    // the agent tool with user_asked). PDBs: the servers named on the
+    // command line, else Microsoft's public symbol server; "none" turns
+    // PDB downloads off.
+    bool noSymbolServer = false;
+    for (const std::string &u : symbolServers) {
+      if (llvm::StringRef(u).equals_insensitive("none"))
+        noSymbolServer = true;
+      else
+        d.symbolServers.push_back(u);
+    }
+    if (symbolServers.empty())
+      d.symbolServers.push_back(Session::kMicrosoftSymbolServer);
+    if (noSymbolServer)
+      d.symbolServers.clear();
     for (const std::string &u : debuginfodServers) {
       if (u != "env") {
         d.debuginfodServers.push_back(u);
@@ -6168,21 +6203,23 @@ int main(int argc, char **argv) {
           d.debuginfodServers.push_back(x.str());
       }
     }
-    if (!d.symbolServers.empty() || !d.debuginfodServers.empty()) {
-      d.downloadDir = downloadDirOpt;
-      if (d.downloadDir.empty()) {
-        llvm::SmallString<256> home;
-        if (llvm::sys::path::cache_directory(home)) {
-          llvm::sys::path::append(home, "kraftwerk", "debug");
-          d.downloadDir = std::string(home);
-        }
+    // The download cache (symsrv and .build-id layouts): searched like a
+    // local symbol store, so a file downloaded once is found from then on.
+    // The default one is a system path (not with --no-system-debug-paths).
+    d.downloadDir = downloadDirOpt;
+    if (d.downloadDir.empty()) {
+      llvm::SmallString<256> home;
+      if (llvm::sys::path::cache_directory(home)) {
+        llvm::sys::path::append(home, "kraftwerk", "debug");
+        d.downloadDir = std::string(home);
       }
-      if (!d.downloadDir.empty()) {
-        d.locate.symbolStores.push_back(d.downloadDir);
-        d.locate.debugDirs.push_back(d.downloadDir);
-      }
-      d.fetch = fetchToFile;
     }
+    if (!d.downloadDir.empty() && (!downloadDirOpt.empty() || !noSystemDebugPaths)) {
+      d.locate.symbolStores.push_back(d.downloadDir);
+      d.locate.debugDirs.push_back(d.downloadDir);
+    }
+    if (!d.symbolServers.empty() || !d.debuginfodServers.empty())
+      d.fetch = fetchToFile;
     Session::setDebugOptions(d);
   }
   BinaryImage::setPreferredSlice(sliceOpt);

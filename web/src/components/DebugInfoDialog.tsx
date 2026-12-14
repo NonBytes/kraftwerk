@@ -4,6 +4,7 @@ import { getState, setState, setStatus, userTypesChanged } from '../store';
 import { Modal } from './Dialogs';
 
 const close = () => setState({ dialog: null });
+const mb = (n: number) => (n / 1048576).toFixed(n < 10485760 ? 1 : 0) + ' MB';
 
 /** Keeps the session's copy (status bar) in step with the server's. */
 function updateSession(d: DebugInfo) {
@@ -88,6 +89,8 @@ export function DebugInfoDialog() {
       summary = `${name} has its DWARF debug info in a separate file${ids ? ` (${ids})` : ''}.`;
     }
   }
+  const canDownload = !!info?.downloads?.length && !info.source && info.state !== 'loaded';
+  const servers = (info?.downloadServers ?? []).join(' or ') || 'symbol server';
   const stateText: Record<string, string> = {
     available: 'Found a matching file; not loaded.',
     missing: 'No matching file found.',
@@ -103,8 +106,16 @@ export function DebugInfoDialog() {
         {info.kind !== 'none' && <div className="hint">{stateText[info.state] ?? info.state}{info.source && info.state !== 'loaded' ? ` ${info.source}` : ''}</div>}
         {info.error && <div className="error-box">Loading failed: {info.error}</div>}
         {info.loaded && <div className="hint">{info.loaded.source}: {info.loaded.functions} functions, {info.loaded.globals} globals{info.loaded.cached ? ' (from the project\'s cache)' : ''}</div>}
+        {canDownload && !busy && <div className="hint" style={{ marginTop: 8 }}>
+          Not found locally. {info.name ?? 'The debug file'} can be downloaded from the {servers}
+          {info.cacheDir ? <> and kept in the cache <span className="mono">{info.cacheDir}</span>, where it is found next time</> : null}.
+          Only the file name and its {pdb ? 'GUID' : 'build id'} are sent.
+        </div>}
         {busy && progress && <div className="hint">
-          Loading: {progress.phase}{progress.total ? ` ${progress.current} / ${progress.total}` : ''} ({progress.elapsed.toFixed(1)} s){' '}
+          {progress.phase.startsWith('downloading') ? 'Downloading' : 'Loading'}: {progress.phase.startsWith('downloading') ? progress.phase.slice(12) : progress.phase}
+          {progress.phase.startsWith('downloading')
+            ? (progress.current ? ` ${mb(progress.current)}${progress.total ? ` / ${mb(progress.total)}` : ''}` : '')
+            : progress.total ? ` ${progress.current} / ${progress.total}` : ''} ({progress.elapsed.toFixed(1)} s){' '}
           <button className="btn" onClick={() => api.cancelDebugLoad()}>Cancel</button>
         </div>}
         {info.loaded && info.loaded.warnings.length > 0 && <div className="error-box">{info.loaded.warnings.join('\n')}</div>}
@@ -149,13 +160,14 @@ export function DebugInfoDialog() {
           <button className="btn" onClick={decline} title="Don't ask again for this project">Not now</button>}
         <span style={{ flex: 1 }} />
         <button className="btn" onClick={close}>Close</button>
-        {!!info?.downloads?.length && !info.source && info.state !== 'loaded' &&
-          <button className="btn" disabled={busy} onClick={download}
-                  title={`Fetch it from ${info.downloads.join(' or ')} (a network download)`}>Download</button>}
+        {canDownload &&
+          <button className="btn primary" disabled={busy} onClick={download}
+                  title={`Fetch it from ${info!.downloads!.join(' or ')} (a network download)`}>
+            {busy ? 'Downloading…' : `Download from ${servers}`}</button>}
         {info?.state === 'loaded'
           ? <><button className="btn" disabled={busy} onClick={() => load(info.loaded?.path)} title="Read the file again">Reload</button>
               <button className="btn" disabled={busy} onClick={unload} title="Drop names and starts from debug info; kept for this project">Unload</button></>
-          : <button className="btn primary" disabled={busy || !info?.source} onClick={() => load()}
+          : !canDownload && <button className="btn primary" disabled={busy || !info?.source} onClick={() => load()}
                     title={info?.source ? `Load ${info.source}` : 'No matching file found: choose one'}>{busy ? 'Loading…' : 'Load'}</button>}
       </div>
     </Modal>

@@ -313,6 +313,12 @@ public:
                        std::string &error)>
         fetch;
   };
+  /// Microsoft's public symbol server (the default for PDB downloads).
+  static constexpr const char *kMicrosoftSymbolServer =
+      "https://msdl.microsoft.com/download/symbols";
+  /// A download URL's server as the user knows it: "Microsoft symbol
+  /// server" for kMicrosoftSymbolServer, else the URL's host.
+  static std::string debugServerName(const std::string &url);
   static void setDebugOptions(const DebugOptions &o);
   static DebugOptions debugOptions();
   /// Where the binary's debug info is (looked up on open, again on

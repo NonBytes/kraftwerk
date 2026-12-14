@@ -50,8 +50,12 @@ export interface DebugInfo {
   identity: string;
   /** Why the last load failed. */
   error?: string;
-  /** Where the missing file can be downloaded from (servers given to the server). */
+  /** Where the missing file can be downloaded from (only when the user asks). */
   downloads?: string[];
+  /** The servers of `downloads` by name ("Microsoft symbol server", a host). */
+  downloadServers?: string[];
+  /** Where downloaded debug files are kept (searched on every open). */
+  cacheDir?: string;
   /** What is loaded. */
   loaded?: { source: string; path: string; functions: number; globals: number; cached?: boolean; warnings: string[] };
 }

@@ -11,11 +11,17 @@
 # RUN: clang --target=x86_64-pc-windows-msvc -O2 -g -gcodeview -c %S/../Inputs/optimized.c -o %t/other/x.obj
 # RUN: lld-link /nologo /debug /entry:mainCRTStartup /subsystem:console /nodefaultlib %t/other/x.obj /out:%t/other/x.exe /pdb:%t/other/x.pdb
 
-# Without a server nothing is offered.
-# RUN: kraftwerk-server %t/b/x.exe --no-system-debug-paths --tool=debug_info | FileCheck %s --check-prefix=NOSERVER
+# Without --symbol-server, Microsoft's public symbol server is offered
+# (nothing is fetched until the user asks).
+# RUN: kraftwerk-server %t/b/x.exe --no-system-debug-paths --tool=debug_info | FileCheck %s --check-prefix=DEFAULT
+# DEFAULT: found: nothing
+# DEFAULT: can download: https://msdl.microsoft.com/download/symbols/x.pdb/{{[0-9A-F]+}}/x.pdb
+# DEFAULT: can download: https://msdl.microsoft.com/download/symbols/x.pdb/{{[0-9A-F]+}}/x.pd_
+# --symbol-server=none: nothing is offered.
+# RUN: kraftwerk-server %t/b/x.exe --no-system-debug-paths --symbol-server=none --tool=debug_info | FileCheck %s --check-prefix=NOSERVER
 # NOSERVER: found: nothing
 # NOSERVER-NOT: can download
-# RUN: kraftwerk-server %t/b/x.exe --no-system-debug-paths --tool=download_debug_info --tool-args='{"user_asked":true}' | FileCheck %s --check-prefix=NOTHING
+# RUN: kraftwerk-server %t/b/x.exe --no-system-debug-paths --symbol-server=none --tool=download_debug_info --tool-args='{"user_asked":true}' | FileCheck %s --check-prefix=NOTHING
 # NOTHING: error: nothing to download from: start the server with --symbol-server
 
 # With one: where it would come from; the agent asks the user first.
@@ -48,6 +54,16 @@
 # Found there on the next open (no server needed).
 # RUN: kraftwerk-server %t/b/x.exe --no-system-debug-paths --symbol-store=%t/dl --tool=debug_info | FileCheck %s --check-prefix=STORED
 # STORED: debug info: PDB (loaded)
+
+# The default cache (XDG_CACHE_HOME/kraftwerk/debug): the download goes
+# there, and later opens find it there without a server.
+# RUN: %python %S/../Inputs/serve.py --map /x.pdb=%t/served.pdb -- env XDG_CACHE_HOME=%t/xdg kraftwerk-server %t/b/x.exe --project-dir=%t/p1 --symbol-server=http://127.0.0.1:{PORT}/sym --tool=download_debug_info --tool-args='{"user_asked":true}' | FileCheck %s --check-prefix=CACHED
+# CACHED: downloaded and loaded PDB: {{.*}}xdg{{[/\\]}}kraftwerk{{[/\\]}}debug{{[/\\]}}x.pdb{{[/\\]}}{{[0-9A-F]+}}{{[/\\]}}x.pdb: 8 functions, 2 globals
+# RUN: env XDG_CACHE_HOME=%t/xdg kraftwerk-server %t/b/x.exe --project-dir=%t/p2 --symbol-server=none --tool=debug_info | FileCheck %s --check-prefix=FROMCACHE
+# FROMCACHE: debug info: PDB
+# FROMCACHE: found: {{.*}}xdg{{[/\\]}}kraftwerk{{[/\\]}}debug{{[/\\]}}x.pdb{{[/\\]}}{{[0-9A-F]+}}{{[/\\]}}x.pdb
+# RUN: env XDG_CACHE_HOME=%t/xdg kraftwerk-server %t/b/x.exe --project-dir=%t/p3 --no-system-debug-paths --symbol-server=none --tool=debug_info | FileCheck %s --check-prefix=NOCACHE
+# NOCACHE: found: nothing
 
 # DWARF by build id from debuginfod.
 # RUN: clang --target=x86_64-linux-gnu -O1 -g -shared -fPIC -nostdlib -fno-stack-protector -fvisibility=hidden -fuse-ld=lld -Wl,--build-id=sha1 %S/../Inputs/debuginfo.c -o %t/b/x.so

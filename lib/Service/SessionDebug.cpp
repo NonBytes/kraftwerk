@@ -52,6 +52,16 @@ void store(Session &s, json::Object o) {
 }
 } // namespace
 
+std::string Session::debugServerName(const std::string &url) {
+  llvm::StringRef u(url);
+  if (u.starts_with(kMicrosoftSymbolServer))
+    return "Microsoft symbol server";
+  llvm::StringRef rest = u;
+  if (size_t at = rest.find("://"); at != llvm::StringRef::npos)
+    rest = rest.drop_front(at + 3);
+  return rest.take_until([](char c) { return c == '/'; }).str();
+}
+
 void Session::setDebugOptions(const DebugOptions &o) {
   std::lock_guard<std::mutex> g(optionsMu);
   options() = o;
@@ -220,8 +230,10 @@ std::string Session::downloadDebugInfo(DebugProgress *progress) {
       errors += "cannot store " + d.path + ": " + ec.message() + "; ";
       continue;
     }
+    // Found from now on when the cache is searched; loaded by its path
+    // otherwise (--no-system-debug-paths with the default cache).
     locateDebug();
-    return loadDebugInfo("", false, true, progress);
+    return loadDebugInfo(debugLocation().found ? "" : d.path, false, true, progress);
   }
   if (errors.size() >= 2)
     errors.resize(errors.size() - 2);
