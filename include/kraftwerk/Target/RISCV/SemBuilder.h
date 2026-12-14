@@ -158,7 +158,10 @@ public:
   bool isZero(unsigned i);
 
   //===--- Floating point ----------------------------------------------===//
-  /// Rounding mode of immediate i (the rm field), or Dyn.
+  /// Rounding mode of immediate i (the rm field), or Dyn. The pseudo
+  /// operand indices kRmDyn and kRmRtz stand for the dynamic mode and
+  /// round-toward-zero (vector instructions have no rm field).
+  static constexpr unsigned kRmDyn = ~0u, kRmRtz = ~0u - 1;
   unsigned rm(unsigned i);
   /// The canonical NaN at width w, and `v` with NaN replaced by it.
   Value canonNaN(unsigned w);

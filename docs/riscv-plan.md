@@ -125,12 +125,21 @@ passes.
     add, compares into masks, mask logical ops, vcpop/vfirst/vid, merges and
     moves (incl. vmv.x.s/vmv.s.x, vfmv), slides and vrgather (dynamic offsets
     and indices by shifting the whole group), integer reductions incl.
-    widening, vzext/vsext, FP compares, loads and stores: unit-stride
+    widening, vzext/vsext, FP compares, FP arithmetic (add..div incl. the
+    reversed forms, min/max, sign injection, sqrt, class, the eight
+    multiply-adds; widening add/sub/mul/multiply-add with an exact widening
+    and one rounding at 2*SEW), FP conversions (single, widening and
+    narrowing, the RTZ forms, round-to-odd from the round-to-nearest result),
+    FP reductions (sums in element order as QEMU, min/max, widening sums),
+    vfslide1up/down (added after the V7 commit; the arithmetic assumes RNE
+    for the dynamic mode as the scalar instructions do, conversions honour
+    frm exactly), loads and stores: unit-stride
     (incl. fault-only-first as a plain load), strided, indexed, segment
     (nf 2-8), mask (vlm/vsm), whole-register; vmv<n>r.
   - Not modelled: vsetvl (vtype in a register), fixed-point/saturating
-    arithmetic, FP arithmetic and conversions, add-with-carry, vcompress,
-    viota, vmsbf/vmsif/vmsof, vtype's altfmt bit. Loads read every element
+    arithmetic (needs vxrm/vxsat), vfrec7/vfrsqrt7 (the spec's tables),
+    add-with-carry, vcompress, viota, vmsbf/vmsif/vmsof, vtype's altfmt bit,
+    the BF16 and matrix/dot extensions. Loads read every element
     below VLMAX (fault suppression of inactive elements not modelled, as
     for x86 masked loads).
   - Validation: forms against `qemu-riscv64`/`qemu-riscv32 -cpu
@@ -138,10 +147,19 @@ passes.
     encoding runs after a `vsetivli` with a random legal vtype and AVL
     (part of the lifted code), with a SIGILL handler (on an alternate
     stack) marking encodings QEMU finds reserved. ~6000 encodings over 8
-    seeds with 0 failures. End to end: 12 clang-vectorized loops
+    seeds with 0 failures; FP opcodes get edge values (zeros, infinities,
+    NaNs, subnormals, narrowing overflow) in the vector registers, and
+    vector FP arithmetic runs with frm = RNE (`KRAFTWERK_SHOW_SKIPS=1`
+    lists encodings the lifter refuses). End to end: 20 clang-vectorized loops
     (`test/Inputs/riscv/rvv.c`) lifted to LLVM IR with state wrappers and
     run on the host against the same C compiled for the host, 23 sizes
-    each (`rvv-driver.c`). The NDK's riscv64 `libc++_shared.so`: 2647 of
+    each (`rvv-driver.c`; 8 of them FP: fma, ordered dot product,
+    conversions, widen/narrow, fmax reduction, sqrt/abs/copysign).
+  - C view: a constant fa0 on one return path (the empty loop's
+    `fmv.d.x fa0, zero`) no longer vetoes an FP result, fmax/fsgnj results
+    (integer selects, operands bitcast to float) count as FP, and a0
+    merged from pointer scratch is no result: `double dot_f64(...)`,
+    `float max_f32(...)`. The NDK's riscv64 `libc++_shared.so`: 2647 of
     2647 functions without gaps (2307 before V7).
 - Tests: `test/Lift/riscv-{functions,forms,qemu,cond,resolve,obf,elf,ndk,
   rvv,rvv-qemu}.test`, `test/Lift/riscv32-{functions,forms,qemu,elf}.test`,

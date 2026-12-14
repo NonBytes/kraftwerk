@@ -405,7 +405,13 @@ unsigned coreMode(unsigned rm) {
 }
 } // namespace
 
-unsigned SemBuilder::rm(unsigned i) { return unsigned(rawImm(i)); }
+unsigned SemBuilder::rm(unsigned i) {
+  if (i == kRmDyn)
+    return unsigned(RoundingMode::Dyn);
+  if (i == kRmRtz)
+    return unsigned(RoundingMode::RTZ);
+  return unsigned(rawImm(i));
+}
 
 Value SemBuilder::isNaN(Value v) {
   unsigned w = widthOf(v);

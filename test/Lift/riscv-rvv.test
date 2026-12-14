@@ -1,17 +1,21 @@
 # RVV 1.0 (VLEN = 128). Vectorized loops end to end: the lifted functions
 # (LLVM IR with state wrappers) run on the host and must agree with the same
-# C compiled for the host, for 23 sizes each (rvv-driver.c).
+# C compiled for the host, for 23 sizes each (rvv-driver.c); the FP loops
+# run with frm = RNE.
 # REQUIRES: riscv, riscv-cross
-# RUN: %clang-rvv %S/../Inputs/riscv/rvv.c -o %t
+# RUN: %clang-rvv -fno-math-errno -ffp-contract=off \
+# RUN:   %S/../Inputs/riscv/rvv.c -o %t
 # RUN: kraftwerk-lift %t --func=vadd_i32 --func=sum_i32 --func=count_eq \
 # RUN:   --func=max_i16 --func=widen_sum --func=saxpy_i32 --func=clamp_u8 \
 # RUN:   --func=split_i16 --func=reverse_i32 --func=every3_i32 \
-# RUN:   --func=narrow_u16 --func=select_i64 --emit=llvm --state-wrapper -O \
+# RUN:   --func=narrow_u16 --func=select_i64 --func=saxpy_f32 --func=dot_f64 \
+# RUN:   --func=i2f_f32 --func=f2i_i32 --func=widen_f64 --func=narrow_f32 \
+# RUN:   --func=max_f32 --func=abs_sqrt_f64 --emit=llvm --state-wrapper -O \
 # RUN:   > %t.ll
-# RUN: clang -O1 -w %t.ll %S/../Inputs/riscv/rvv-driver.c \
-# RUN:   -I %S/../Inputs/riscv -o %t.run
+# RUN: clang -O1 -w -ffp-contract=off %t.ll %S/../Inputs/riscv/rvv-driver.c \
+# RUN:   -I %S/../Inputs/riscv -lm -o %t.run
 # RUN: %t.run | FileCheck %s --check-prefix=E2E
-# E2E: ok 276
+# E2E: ok 460
 
 # The vector registers are no parameters: agnostic elements are ones, not
 # the old register contents.
@@ -20,6 +24,18 @@
 # RUN:   --tool-args='{"addr":"vadd_i32","abi":"lp64d","view":"c"}' \
 # RUN:   | FileCheck %s --check-prefix=SIG
 # SIG: C signature: i64 vadd_i32(a0, a1, a2, a3)
+
+# FP results in fa0: a constant fa0 on the empty-loop path (fmv.d.x fa0,
+# zero) does not veto them, fmax results (integer selects on the bit
+# pattern) count as float, and a0 merged from pointer scratch is no result.
+# RUN: kraftwerk-server %t --tool=lift \
+# RUN:   --tool-args='{"addr":"dot_f64","abi":"lp64d","view":"c"}' \
+# RUN:   | FileCheck %s --check-prefix=RETD
+# RETD: C signature: double dot_f64(a0, a1, a2)
+# RUN: kraftwerk-server %t --tool=lift \
+# RUN:   --tool-args='{"addr":"max_f32","abi":"lp64d","view":"c"}' \
+# RUN:   | FileCheck %s --check-prefix=RETF
+# RETF: C signature: float max_f32(a0, a1)
 
 # The vtype dataflow: paths that agree on vtype lift (vl stays dynamic);
 # disagreeing paths, a call in between or no vsetvli at all are refused.

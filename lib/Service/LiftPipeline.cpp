@@ -1350,6 +1350,14 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
                : ft.getWidth() == 80 && arch->arch == common::Arch::X86_32
                    ? 80 // x87 st0
                    : 0;
+      // RISC-V: fmin/fmax and sign injection are integer selects on the
+      // bit pattern; the operands are bitcast to float for the compares.
+      if (arch->isRiscv() && x != entry.getArgument(kFpRet))
+        for (Operation *u : x.getUsers())
+          if (auto bc = dyn_cast<arith::BitcastOp>(u))
+            if (auto ft = dyn_cast<FloatType>(bc.getType());
+                ft && ft.getWidth() <= 64)
+              return ft.getWidth();
       if (auto arg = dyn_cast<BlockArgument>(x)) {
         if (arg.getOwner() == &entry)
           return 0;
@@ -1415,6 +1423,19 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
   // computed by FP code in fa0 and a0 is only scratch there (a constant,
   // or a value something else in the function uses too), the result is
   // fa0.
+  // RISC-V: a constant returned in fa0 (`fmv.d.x fa0, zero` on the path of
+  // an empty loop) is built from an integer register and says nothing
+  // about the type: neither FP nor not.
+  auto constFa0 = [&](Value f) {
+    if (!arch->isRiscv())
+      return false;
+    if (matchPattern(f, m_Constant()))
+      return true;
+    auto cat = f.getDefiningOp<mach::ConcatOp>();
+    return cat && llvm::all_of(cat.getParts(), [](Value p) {
+             return matchPattern(p, m_Constant());
+           });
+  };
   if (sig.returnsRax && kFpRet != ~0u &&
       arch->isRiscv()) {
     bool all = true, any = false;
@@ -1424,16 +1445,49 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
         all = false;
         return;
       }
-      any = true;
       Value f = ret.getOperand(kFpRet), r = ret.getOperand(kRet);
+      if (constFa0(f))
+        return;
+      any = true;
       if (f == entryF || !fpWidth(f)) {
         all = false;
         return;
       }
+      // Scratch: a constant, a value something other than returns and
+      // branches uses, or a merge (block argument) of scratch values.
+      llvm::DenseSet<Value> seenR;
+      std::function<bool(Value, unsigned)> scratchOf = [&](Value v,
+                                                           unsigned depth) {
+        if (matchPattern(v, m_Constant()))
+          return true;
+        if (llvm::any_of(v.getUsers(), [](Operation *u) {
+              return !isa<func::ReturnOp, BranchOpInterface>(u);
+            }))
+          return true;
+        auto arg = dyn_cast<BlockArgument>(v);
+        if (!arg || arg.getOwner() == &entry || depth > 8)
+          return false;
+        if (!seenR.insert(v).second)
+          return true; // a loop: decided by the other inputs
+        Block *blk = arg.getOwner();
+        if (blk->hasNoPredecessors())
+          return false;
+        for (auto it = blk->pred_begin(); it != blk->pred_end(); ++it) {
+          auto br = dyn_cast<BranchOpInterface>((*it)->getTerminator());
+          if (!br)
+            return false;
+          Value in = br.getSuccessorOperands(
+              it.getSuccessorIndex())[arg.getArgNumber()];
+          if (!in || !scratchOf(in, depth + 1))
+            return false;
+        }
+        return true;
+      };
       bool scratch = matchPattern(r, m_Constant()) ||
                      llvm::any_of(r.getUsers(), [](Operation *u) {
                        return !isa<func::ReturnOp>(u);
-                     });
+                     }) ||
+                     scratchOf(r, 0);
       if (!scratch)
         all = false;
     });
@@ -1450,6 +1504,8 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
         return;
       }
       Value x = ret.getOperand(kFpRet);
+      if (constFa0(x))
+        return;
       unsigned b = x == entryX ? 0 : fpWidth(x);
       if (!b) {
         all = false;

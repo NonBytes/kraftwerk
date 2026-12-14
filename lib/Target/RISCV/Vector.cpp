@@ -356,6 +356,13 @@ private:
   void reduction(StringRef base);
   void extend(StringRef base, unsigned log2div);
   void maskLogical(StringRef base);
+  void fpBinary(StringRef base, StringRef form);
+  void fpMacc(StringRef base, StringRef form);
+  void fpUnary(StringRef base);
+  void fpWidening(StringRef base, StringRef form);
+  void fpConvert(StringRef name);
+  /// 2*SEW float -> SEW float rounded to odd (vfncvt.rod).
+  Value roundToOdd(unsigned w, Value a);
   void memory(StringRef name);
 };
 
@@ -546,6 +553,21 @@ void VecLifter::run() {
     return memory(name);
   if (base.starts_with("VMF"))
     return fcompare(base, form);
+  if (name.starts_with("VFCVT_") || name.starts_with("VFWCVT_") ||
+      name.starts_with("VFNCVT_"))
+    return fpConvert(name);
+  if (base == "VFSQRT" || base == "VFCLASS")
+    return fpUnary(base);
+  if (base == "VFMACC" || base == "VFNMACC" || base == "VFMSAC" ||
+      base == "VFNMSAC" || base == "VFMADD" || base == "VFNMADD" ||
+      base == "VFMSUB" || base == "VFNMSUB" || base.starts_with("VFWMACC") ||
+      base.starts_with("VFWNMACC") || base.starts_with("VFWMSAC") ||
+      base.starts_with("VFWNMSAC"))
+    return fpMacc(base, form);
+  if (base.starts_with("VFW"))
+    return fpWidening(base, form);
+  if (base.starts_with("VF") && !base.starts_with("VFSLIDE"))
+    return fpBinary(base, form);
   if (base.starts_with("VMS"))
     return compare(base, form);
   if (base == "VMACC" || base == "VNMSAC" || base == "VMADD" ||
@@ -557,7 +579,7 @@ void VecLifter::run() {
     return widening(base, form);
   if (base == "VNSRL" || base == "VNSRA")
     return narrowing(base, form);
-  if (base.starts_with("VSLIDE"))
+  if (base.starts_with("VSLIDE") || base.starts_with("VFSLIDE"))
     return slide(base, form);
   if (base == "VRGATHER")
     return gather(form);
@@ -817,8 +839,11 @@ void VecLifter::slide(StringRef base, StringRef form) {
   mk = m;
   bool up = base == "VSLIDEUP" || base == "VSLIDE1UP";
   bool one = base.starts_with("VSLIDE1");
-  if (base.starts_with("VFSLIDE"))
-    return s.fail("vector instruction not modelled");
+  if (base.starts_with("VFSLIDE")) {
+    fpSew();
+    up = base == "VFSLIDE1UP";
+    one = true;
+  }
   src(vs2, t.lmul);
   align(vd, t.lmul);
   vmOk(m, vd);
@@ -895,11 +920,17 @@ void VecLifter::gather(StringRef form) {
 }
 
 void VecLifter::reduction(StringRef base) {
-  bool widen = base.starts_with("VWRED");
+  // VREDSUM.., VWREDSUM(U), VFREDOSUM/USUM/MIN/MAX, VFWREDOSUM/USUM.
+  bool fp = base.starts_with("VF");
+  StringRef rest = base.drop_front(fp ? 2 : 1); // [W]RED<op>
+  bool widen = rest.starts_with("W");
+  StringRef op = rest.drop_front(widen ? 4 : 3);
   unsigned w = t.sew, rw = widen ? 2 * w : w;
   int vd = vreg(0), vs2 = vreg(1), vs1 = vreg(2);
   bool m = masked(3);
   mk = m;
+  if (fp)
+    fpSew();
   src(vs2, t.lmul);
   src(vs1, 0);
   if (widen) {
@@ -908,31 +939,246 @@ void VecLifter::reduction(StringRef base) {
   }
   if (!ok)
     return;
-  StringRef op = base.drop_front(widen ? 5 : 4); // SUM AND OR XOR MIN...
   using Fn = std::function<Value(Value, Value)>;
-  Fn fn = llvm::StringSwitch<Fn>(op)
-              .Case("SUM", [&](Value a, Value b) { return s.add(a, b); })
-              .Case("SUMU", [&](Value a, Value b) { return s.add(a, b); })
-              .Case("AND", [&](Value a, Value b) { return s.and_(a, b); })
-              .Case("OR", [&](Value a, Value b) { return s.or_(a, b); })
-              .Case("XOR", [&](Value a, Value b) { return s.xor_(a, b); })
-              .Case("MINU", [&](Value a, Value b) { return s.umin(a, b); })
-              .Case("MIN", [&](Value a, Value b) { return s.smin(a, b); })
-              .Case("MAXU", [&](Value a, Value b) { return s.umax(a, b); })
-              .Case("MAX", [&](Value a, Value b) { return s.smax(a, b); })
-              .Default(nullptr);
+  Fn fn;
+  if (fp) {
+    // Ordered and unordered sums alike in element order (as QEMU).
+    fn = llvm::StringSwitch<Fn>(op)
+             .Cases({"OSUM", "USUM"},
+                    [&](Value a, Value b) {
+                      return s.fbin("add", a, b, SemBuilder::kRmDyn);
+                    })
+             .Case("MIN", [&](Value a, Value b) { return s.fminR(a, b); })
+             .Case("MAX", [&](Value a, Value b) { return s.fmaxR(a, b); })
+             .Default(nullptr);
+  } else {
+    fn = llvm::StringSwitch<Fn>(op)
+             .Case("SUM", [&](Value a, Value b) { return s.add(a, b); })
+             .Case("SUMU", [&](Value a, Value b) { return s.add(a, b); })
+             .Case("AND", [&](Value a, Value b) { return s.and_(a, b); })
+             .Case("OR", [&](Value a, Value b) { return s.or_(a, b); })
+             .Case("XOR", [&](Value a, Value b) { return s.xor_(a, b); })
+             .Case("MINU", [&](Value a, Value b) { return s.umin(a, b); })
+             .Case("MIN", [&](Value a, Value b) { return s.smin(a, b); })
+             .Case("MAXU", [&](Value a, Value b) { return s.umax(a, b); })
+             .Case("MAX", [&](Value a, Value b) { return s.smax(a, b); })
+             .Default(nullptr);
+  }
   if (!fn)
     return s.fail("vector instruction not modelled");
   Value r = elem(vs1, rw, 0);
   for (unsigned i = 0; i < vlmax; ++i) {
     Value e = bodyElem(vs2, w, i);
     if (widen)
-      e = op == "SUMU" ? s.zext(rw, e) : s.sext(rw, e);
+      e = fp ? s.fpconv(rw, e) : op == "SUMU" ? s.zext(rw, e) : s.sext(rw, e);
     r = s.select(active(i, m), fn(r, e), r);
   }
   Value old = s.state.v[vd];
   Value nv = s.insertBits(r, t.ta ? s.cst(-1, 128) : old, 0);
   s.next.v[vd] = s.select(s.ne(vl(), s.cst(0, 64)), nv, old);
+}
+
+void VecLifter::fpBinary(StringRef base, StringRef form) {
+  unsigned w = t.sew;
+  const unsigned dyn = SemBuilder::kRmDyn;
+  using Fn = std::function<Value(Value, Value)>;
+  auto bin = [&](StringRef k, bool swap) -> Fn {
+    return [&, k, swap](Value a, Value b) {
+      return swap ? s.fbin(k, b, a, dyn) : s.fbin(k, a, b, dyn);
+    };
+  };
+  Fn fn = llvm::StringSwitch<Fn>(base)
+              .Case("VFADD", bin("add", false))
+              .Case("VFSUB", bin("sub", false))
+              .Case("VFRSUB", bin("sub", true))
+              .Case("VFMUL", bin("mul", false))
+              .Case("VFDIV", bin("div", false))
+              .Case("VFRDIV", bin("div", true))
+              .Case("VFMIN", [&](Value a, Value b) { return s.fminR(a, b); })
+              .Case("VFMAX", [&](Value a, Value b) { return s.fmaxR(a, b); })
+              .Case("VFSGNJ", [&](Value a, Value b) { return s.fsgnj(0, a, b); })
+              .Case("VFSGNJN",
+                    [&](Value a, Value b) { return s.fsgnj(1, a, b); })
+              .Case("VFSGNJX",
+                    [&](Value a, Value b) { return s.fsgnj(2, a, b); })
+              .Default(nullptr);
+  if (!fn)
+    return s.fail("vector instruction not modelled");
+  int vd = vreg(0), vs2 = vreg(1);
+  bool vv = form == "VV";
+  int vs1 = vv ? vreg(2) : 0;
+  bool m = masked(3);
+  mk = m;
+  fpSew();
+  checkSS(vd, vs2, m);
+  if (vv)
+    src(vs1, t.lmul);
+  if (!ok)
+    return;
+  Value x = vv ? Value() : scalar(2, w);
+  write(vd, w, t.lmul, m, [&](unsigned i) {
+    return fn(bodyElem(vs2, w, i), vv ? bodyElem(vs1, w, i) : x);
+  });
+}
+
+void VecLifter::fpMacc(StringRef base, StringRef form) {
+  // vfmacc vd, vs1|rs1, vs2: MC operands vd, vd (tied), vs1|rs1, vs2, vm.
+  // The *ACC/*SAC forms add to vd, the *ADD/*SUB forms multiply vd.
+  bool widen = base.starts_with("VFW");
+  StringRef op = base.drop_front(widen ? 3 : 2); // MACC NMACC MSAC ...
+  unsigned w = t.sew, rw = widen ? 2 * w : w;
+  bool vv = form == "VV";
+  int vd = vreg(0);
+  int vs1 = vv ? vreg(2) : 0, vs2 = vreg(3);
+  bool m = masked(4);
+  mk = m;
+  fpSew();
+  if (widen) {
+    checkDS(vd, vs2, m);
+    diffEew(vd, t.lmul + 1, vs2, t.lmul);
+    if (vv) {
+      src(vs1, t.lmul);
+      noOver(vd, t.lmul + 1, vs1, t.lmul);
+      diffEew(vd, t.lmul + 1, vs1, t.lmul);
+    }
+  } else {
+    checkSS(vd, vs2, m);
+    if (vv)
+      src(vs1, t.lmul);
+  }
+  if (!ok)
+    return;
+  bool negP = op.starts_with("N"), negC;
+  StringRef core = op.drop_front(negP ? 1 : 0);
+  bool acc = core == "MACC" || core == "MSAC";
+  // macc: +ab+c, nmacc: -ab-c, msac: +ab-c, nmsac: -ab+c (and likewise
+  // madd/nmadd/msub/nmsub).
+  negC = core == "MACC" || core == "MADD" ? negP : !negP;
+  auto up = [&](Value v) { return widen ? s.fpconv(rw, v) : v; };
+  Value x = vv ? Value() : up(scalar(2, w));
+  write(vd, rw, widen ? t.lmul + 1 : t.lmul, m, [&](unsigned i) {
+    Value a = vv ? up(bodyElem(vs1, w, i)) : x;
+    Value b = up(bodyElem(vs2, w, i));
+    Value d = bodyElem(vd, rw, i);
+    return acc ? s.fmaR(a, b, d, negP, negC, SemBuilder::kRmDyn)
+               : s.fmaR(a, d, b, negP, negC, SemBuilder::kRmDyn);
+  });
+}
+
+void VecLifter::fpUnary(StringRef base) {
+  unsigned w = t.sew;
+  int vd = vreg(0), vs2 = vreg(1);
+  bool m = masked(2);
+  mk = m;
+  fpSew();
+  checkSS(vd, vs2, m);
+  if (!ok)
+    return;
+  write(vd, w, t.lmul, m, [&](unsigned i) {
+    Value a = bodyElem(vs2, w, i);
+    if (base == "VFSQRT")
+      return s.fsqrtR(a, SemBuilder::kRmDyn);
+    return s.trunc(w, s.fclass(a));
+  });
+}
+
+void VecLifter::fpWidening(StringRef base, StringRef form) {
+  // vfwadd/vfwsub (.vv .vf .wv .wf), vfwmul (.vv .vf): exact widening,
+  // then one rounding at 2*SEW.
+  unsigned w = t.sew, w2 = 2 * w;
+  bool wide2 = form.starts_with("W");
+  bool vec1 = form.ends_with("V");
+  int vd = vreg(0), vs2 = vreg(1);
+  int vs1 = vec1 ? vreg(2) : 0;
+  bool m = masked(3);
+  mk = m;
+  StringRef op = base.drop_front(3); // ADD SUB MUL
+  if (op != "ADD" && op != "SUB" && op != "MUL")
+    return s.fail("vector instruction not modelled");
+  fpSew();
+  if (wide2) {
+    wideCommon(vd, m);
+    src(vs2, t.lmul + 1);
+    if (vec1) {
+      src(vs1, t.lmul);
+      noOver(vd, t.lmul + 1, vs1, t.lmul);
+      diffEew(vs2, t.lmul + 1, vs1, t.lmul);
+    }
+  } else {
+    checkDS(vd, vs2, m);
+    if (vec1) {
+      src(vs1, t.lmul);
+      noOver(vd, t.lmul + 1, vs1, t.lmul);
+    }
+  }
+  if (!ok)
+    return;
+  Value x = vec1 ? Value() : s.fpconv(w2, scalar(2, w));
+  StringRef k = op == "ADD" ? "add" : op == "SUB" ? "sub" : "mul";
+  write(vd, w2, t.lmul + 1, m, [&](unsigned i) {
+    Value a = wide2 ? bodyElem(vs2, w2, i) : s.fpconv(w2, bodyElem(vs2, w, i));
+    Value b = vec1 ? s.fpconv(w2, bodyElem(vs1, w, i)) : x;
+    return s.fbin(k, a, b, SemBuilder::kRmDyn);
+  });
+}
+
+Value VecLifter::roundToOdd(unsigned w, Value a) {
+  // Round to nearest, step toward zero when that rounded away (an
+  // overflow to infinity becomes the largest finite value), then set the
+  // last bit when inexact.
+  Value r = s.fpconv(w, a);
+  Value back = s.fpconv(s.widthOf(a), r);
+  Value away = s.fcmp("ogt", s.fabs(back), s.fabs(a));
+  Value rz = s.select(away, s.sub(r, s.cst(1, w)), r);
+  Value inexact = s.fcmp("one", back, a);
+  Value res = s.select(inexact, s.or_(rz, s.cst(1, w)), rz);
+  return s.select(s.isNaN(a), s.canonNaN(w), res);
+}
+
+void VecLifter::fpConvert(StringRef name) {
+  // VFCVT_{XU_F,X_F,RTZ_XU_F,RTZ_X_F,F_XU,F_X}_V, VFWCVT_..._V (and
+  // F_F), VFNCVT_..._W (and F_F, ROD_F_F).
+  auto [head, rest] = name.split('_'); // VFCVT | VFWCVT | VFNCVT
+  StringRef kind = rest.rsplit('_').first; // e.g. RTZ_X_F, F_XU, F_F
+  bool wid = head == "VFWCVT", nar = head == "VFNCVT";
+  bool rtz = kind.consume_front("RTZ_");
+  bool rod = kind.consume_front("ROD_");
+  bool toInt = kind.starts_with("X");
+  bool fromInt = kind.ends_with("_X") || kind.ends_with("_XU");
+  bool sgn = kind == "X_F" || kind == "F_X";
+  if (!llvm::is_contained({"XU_F", "X_F", "F_XU", "F_X", "F_F"}, kind) ||
+      (kind == "F_F" && !wid && !nar) || (rod && kind != "F_F") ||
+      (rtz && !toInt))
+    return s.fail("vector instruction not modelled");
+  unsigned w = t.sew;
+  // Source and destination EEW: the float side must be 16, 32 or 64.
+  unsigned sw = nar ? 2 * w : w, dw = wid ? 2 * w : w;
+  unsigned fpw = toInt ? sw : dw; // the float operand's width (F_F: both)
+  int vd = vreg(0), vs2 = vreg(1);
+  bool m = masked(2);
+  mk = m;
+  need(fpw >= 16 && (kind != "F_F" || std::min(sw, dw) >= 16),
+       "no FP at this SEW");
+  if (wid)
+    checkDS(vd, vs2, m);
+  else if (nar)
+    checkSD(vd, vs2, m);
+  else
+    checkSS(vd, vs2, m);
+  if (!ok)
+    return;
+  int dl = wid ? t.lmul + 1 : t.lmul;
+  unsigned rmi = rtz ? SemBuilder::kRmRtz : SemBuilder::kRmDyn;
+  write(vd, dw, dl, m, [&](unsigned i) {
+    Value a = bodyElem(vs2, sw, i);
+    if (toInt)
+      return s.fcvtI(dw, sgn, a, rmi);
+    if (fromInt)
+      return s.fcvtF(dw, sgn, a, rmi);
+    if (rod)
+      return roundToOdd(dw, a);
+    return s.fcvtFF(dw, a, rmi);
+  });
 }
 
 void VecLifter::extend(StringRef base, unsigned log2div) {

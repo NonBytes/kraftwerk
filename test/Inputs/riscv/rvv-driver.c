@@ -18,6 +18,14 @@
 #define every3_i32 ref_every3_i32
 #define narrow_u16 ref_narrow_u16
 #define select_i64 ref_select_i64
+#define saxpy_f32 ref_saxpy_f32
+#define dot_f64 ref_dot_f64
+#define i2f_f32 ref_i2f_f32
+#define f2i_i32 ref_f2i_i32
+#define widen_f64 ref_widen_f64
+#define narrow_f32 ref_narrow_f32
+#define max_f32 ref_max_f32
+#define abs_sqrt_f64 ref_abs_sqrt_f64
 #include "rvv.c"
 
 typedef struct {
@@ -32,6 +40,8 @@ typedef struct {
 LIFTED(vadd_i32) LIFTED(sum_i32) LIFTED(count_eq) LIFTED(max_i16)
 LIFTED(widen_sum) LIFTED(saxpy_i32) LIFTED(clamp_u8) LIFTED(split_i16)
 LIFTED(reverse_i32) LIFTED(every3_i32) LIFTED(narrow_u16) LIFTED(select_i64)
+LIFTED(saxpy_f32) LIFTED(dot_f64) LIFTED(i2f_f32) LIFTED(f2i_i32)
+LIFTED(widen_f64) LIFTED(narrow_f32) LIFTED(max_f32) LIFTED(abs_sqrt_f64)
 
 static uint64_t rng = 88172645463325252ull;
 static uint64_t next(void) {
@@ -75,6 +85,33 @@ static void fill(void) {
   memset(out2, 0x55, sizeof out2);
   memset(ref1, 0x55, sizeof ref1);
   memset(ref2, 0x55, sizeof ref2);
+}
+
+// Finite FP inputs (no NaNs: the host propagates NaN payloads, RISC-V
+// gives the canonical NaN): in1 as floats (within int32 range, most of
+// them inexact), in2 as doubles.
+static void fillFP(void) {
+  for (unsigned i = 0; i < sizeof in1 / 4; ++i) {
+    float f = (float)((int32_t)(next() % 4000001) - 2000000) / 7.0f;
+    if (i % 5 == 0)
+      f *= 1000.0f;
+    memcpy(in1 + 4 * i, &f, 4);
+  }
+  for (unsigned i = 0; i < sizeof in2 / 8; ++i) {
+    double d = (double)((int64_t)(next() % 2000001) - 1000000) / 31.0;
+    memcpy(in2 + 8 * i, &d, 8);
+  }
+}
+static float asF(uint64_t bits) {
+  float f;
+  uint32_t b = (uint32_t)bits;
+  memcpy(&f, &b, 4);
+  return f;
+}
+static double asD(uint64_t bits) {
+  double d;
+  memcpy(&d, &bits, 8);
+  return d;
 }
 
 static void check(const char *what, long n, int ok) {
@@ -151,6 +188,61 @@ int main(void) {
     select_i64_state(&st);
     ref_select_i64((int64_t *)ref1, (int64_t *)in1, (int64_t *)in2, n);
     check("select_i64", n, MEMEQ());
+
+    // Floating point.
+    fill();
+    fillFP();
+    memcpy(out1, in1 + sizeof out1, sizeof out1); // floats
+    memcpy(ref1, in1 + sizeof out1, sizeof ref1);
+    {
+      float a = -1.25f;
+      uint32_t ab;
+      memcpy(&ab, &a, 4);
+      reset((uint64_t)out1, (uint64_t)in1, n, 0, 0);
+      st.f[10] = 0xffffffff00000000ull | ab; // fa0, NaN-boxed
+      saxpy_f32_state(&st);
+      ref_saxpy_f32((float *)ref1, (float *)in1, a, n);
+      check("saxpy_f32", n, MEMEQ());
+    }
+
+    reset((uint64_t)in2, (uint64_t)in2, n, 0, 0);
+    dot_f64_state(&st);
+    {
+      double r = ref_dot_f64((double *)in2, (double *)in2, n);
+      check("dot_f64", n, !memcmp(&st.f[10], &r, 8));
+    }
+
+    reset((uint64_t)out1, (uint64_t)in1, n, 0, 0);
+    i2f_f32_state(&st);
+    ref_i2f_f32((float *)ref1, (int32_t *)in1, n);
+    check("i2f_f32", n, MEMEQ());
+
+    reset((uint64_t)out1, (uint64_t)in1, n, 0, 0);
+    f2i_i32_state(&st);
+    ref_f2i_i32((int32_t *)ref1, (float *)in1, n);
+    check("f2i_i32", n, MEMEQ());
+
+    reset((uint64_t)out1, (uint64_t)in1, n, 0, 0);
+    widen_f64_state(&st);
+    ref_widen_f64((double *)ref1, (float *)in1, n);
+    check("widen_f64", n, MEMEQ());
+
+    reset((uint64_t)out1, (uint64_t)in2, n, 0, 0);
+    narrow_f32_state(&st);
+    ref_narrow_f32((float *)ref1, (double *)in2, n);
+    check("narrow_f32", n, MEMEQ());
+
+    reset((uint64_t)in1, n, 0, 0, 0);
+    max_f32_state(&st);
+    check("max_f32", n,
+          (st.f[10] >> 32) == 0xffffffffu &&
+              asF(st.f[10]) == ref_max_f32((float *)in1, n));
+
+    reset((uint64_t)out1, (uint64_t)in2, n, 0, 0);
+    abs_sqrt_f64_state(&st);
+    ref_abs_sqrt_f64((double *)ref1, (double *)in2, n);
+    check("abs_sqrt_f64", n, MEMEQ());
+    (void)asD;
   }
   if (failures)
     printf("%d of %d checks failed\n", failures, checks);

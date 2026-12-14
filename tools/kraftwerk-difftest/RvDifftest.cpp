@@ -1202,8 +1202,12 @@ static int runQemuForms(mlir::MLIRContext &ctx, const A64Options &o,
         }
       }
       bool fpArith = Regex("^F(ADD|SUB|MUL|DIV|SQRT|N?M(ADD|SUB))_|"
-                           "^FCVT_[SDH]_")
+                           "^FCVT_[SDH]_|^VFW?(ADD|SUB|RSUB|MUL|DIV|RDIV|"
+                           "SQRT|N?M(ACC|SAC|ADD|SUB))_|^VFW?RED[OU]SUM|"
+                           "^VF[WN]?CVT_F_X|^VFNCVT_F_F")
                          .match(name);
+      bool vecFP = c.vec && (StringRef(name).starts_with("VF") ||
+                             StringRef(name).starts_with("VMF"));
       for (unsigned t = 0; t < o.trials; ++t) {
         State in{};
         for (unsigned n = 1; n <= kNumXRegs; ++n) {
@@ -1247,6 +1251,38 @@ static int runQemuForms(mlir::MLIRContext &ctx, const A64Options &o,
         for (auto &v : in.v)
           for (auto &byte : v)
             byte = uint8_t(rng());
+        // FP vector opcodes: half of the 64-bit chunks hold edge values as
+        // one double, two floats or four halves (zeros, infinities, NaNs,
+        // subnormals, values that overflow when narrowed).
+        if (vecFP)
+          for (auto &v : in.v)
+            for (unsigned c8 = 0; c8 < sizeof(v); c8 += 8) {
+              if (rng() % 2)
+                continue;
+              uint64_t chunk = 0;
+              unsigned k = rng() % 3;
+              for (unsigned part = 0; part < (1u << k); ++part) {
+                double d = dEdges[rng() % std::size(dEdges)];
+                if (rng() % 4 == 0)
+                  d *= 1.0 + double(rng() % 1000) / 1024.0;
+                uint64_t bits;
+                if (k == 0) {
+                  std::memcpy(&bits, &d, 8);
+                } else if (k == 1) {
+                  float f32 = float(d);
+                  uint32_t b32;
+                  std::memcpy(&b32, &f32, 4);
+                  bits = b32;
+                } else {
+                  _Float16 h = _Float16(float(d));
+                  uint16_t b16;
+                  std::memcpy(&b16, &h, 2);
+                  bits = b16;
+                }
+                chunk |= bits << (part * (64 >> k));
+              }
+              std::memcpy(&v[c8], &chunk, 8);
+            }
         in.vl = 0; // as the load routine's vsetivli leaves them
         in.vtype = 0;
         if (c.smallX > 0)
@@ -1486,6 +1522,8 @@ static int runQemuForms(mlir::MLIRContext &ctx, const A64Options &o,
       }
       if (StringRef(why).contains("not modelled")) {
         ++skipped; // e.g. directed rounding in arithmetic
+        if (getenv("KRAFTWERK_SHOW_SKIPS"))
+          errs() << "SKIP " << c.name << ": " << why << "\n";
         continue;
       }
       outs() << "FAIL " << c.name << " [" << c.text << "] " << c.enc << ": "
@@ -1813,7 +1851,9 @@ int kraftwerk::runRvForms(mlir::MLIRContext &ctx, const A64Options &o,
                     StringRef(name).starts_with("B") ||
                     StringRef(name).starts_with("C_B");
       bool frmZero = Regex("^F(ADD|SUB|MUL|DIV|SQRT|N?M(ADD|SUB))_|"
-                           "^FCVT_[SDH]_")
+                           "^FCVT_[SDH]_|^VFW?(ADD|SUB|RSUB|MUL|DIV|RDIV|"
+                           "SQRT|N?M(ACC|SAC|ADD|SUB))_|^VFW?RED[OU]SUM|"
+                           "^VF[WN]?CVT_F_X|^VFNCVT_F_F")
                          .match(name);
       for (unsigned t = 0; t < o.trials && ok; ++t) {
         auto r = harness.trial(kAt, j->fn, {}, t, /*formsMode=*/true, keepLr,
