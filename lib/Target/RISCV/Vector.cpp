@@ -59,6 +59,29 @@ std::optional<VType> kraftwerk::rv::decodeVType(uint64_t vt) {
 
 namespace kraftwerk::rv {
 
+namespace {
+// vfrec7.v and vfrsqrt7.v: the 7-bit estimate tables of the RVV 1.0
+// specification (indexed by the top significand bits; for vfrsqrt7 the
+// exponent's low bit first).
+static const uint8_t kRec7[128] = {
+    127, 125, 123, 121, 119, 117, 116, 114, 112, 110, 109, 107, 105, 104, 102,
+    100, 99, 97, 96, 94, 93, 91, 90, 88, 87, 85, 84, 83, 81, 80, 79, 77, 76,
+    75, 74, 72, 71, 70, 69, 68, 66, 65, 64, 63, 62, 61, 60, 59, 58, 57, 56,
+    55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 42, 41, 40, 40, 39,
+    38, 37, 36, 35, 35, 34, 33, 32, 31, 31, 30, 29, 28, 28, 27, 26, 25, 25,
+    24, 23, 23, 22, 21, 21, 20, 19, 19, 18, 17, 17, 16, 15, 15, 14, 14, 13,
+    12, 12, 11, 11, 10, 9, 9, 8, 8, 7, 7, 6, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1, 0,};
+static const uint8_t kRsqrt7[128] = {
+    52, 51, 50, 48, 47, 46, 44, 43, 42, 41, 40, 39, 38, 36, 35, 34, 33, 32,
+    31, 30, 30, 29, 28, 27, 26, 25, 24, 23, 23, 22, 21, 20, 19, 19, 18, 17,
+    16, 16, 15, 14, 14, 13, 12, 12, 11, 10, 10, 9, 9, 8, 7, 7, 6, 6, 5, 4, 4,
+    3, 3, 2, 2, 1, 1, 0, 127, 125, 123, 121, 119, 118, 116, 114, 113, 111,
+    109, 108, 106, 105, 103, 102, 100, 99, 97, 96, 95, 93, 92, 91, 90, 88, 87,
+    86, 85, 84, 83, 82, 80, 79, 78, 77, 76, 75, 74, 73, 72, 71, 70, 70, 69,
+    68, 67, 66, 65, 64, 63, 63, 62, 61, 60, 59, 59, 58, 57, 56, 56, 55, 54,
+    53,};
+} // namespace
+
 class VecLifter {
 public:
   explicit VecLifter(SemBuilder &s) : s(s) {}
@@ -361,6 +384,11 @@ private:
   void fpUnary(StringRef base);
   void fpWidening(StringRef base, StringRef form);
   void fpConvert(StringRef name);
+  void carry(StringRef base, StringRef form);
+  void maskScan(StringRef name);
+  void compress();
+  /// vfrec7/vfrsqrt7 of one element (the specification's algorithm).
+  Value estimate7(Value a, bool rsqrt);
   /// 2*SEW float -> SEW float rounded to odd (vfncvt.rod).
   Value roundToOdd(unsigned w, Value a);
   void memory(StringRef name);
@@ -540,6 +568,15 @@ void VecLifter::run() {
     s.setOp(0, r);
     return;
   }
+  if (base == "VADC" || base == "VSBC" || base == "VMADC" || base == "VMSBC")
+    return carry(base, form);
+  if (name == "VIOTA_M" || name == "VMSBF_M" || name == "VMSIF_M" ||
+      name == "VMSOF_M")
+    return maskScan(name);
+  if (name == "VCOMPRESS_VM")
+    return compress();
+  if (name == "VRGATHEREI16_VV")
+    return gather("EI16");
   if (form == "MM")
     return maskLogical(base);
   if (form == "VS")
@@ -556,7 +593,8 @@ void VecLifter::run() {
   if (name.starts_with("VFCVT_") || name.starts_with("VFWCVT_") ||
       name.starts_with("VFNCVT_"))
     return fpConvert(name);
-  if (base == "VFSQRT" || base == "VFCLASS")
+  if (base == "VFSQRT" || base == "VFCLASS" || base == "VFREC7" ||
+      base == "VFRSQRT7")
     return fpUnary(base);
   if (base == "VFMACC" || base == "VFNMACC" || base == "VFMSAC" ||
       base == "VFNMSAC" || base == "VFMADD" || base == "VFNMADD" ||
@@ -895,15 +933,25 @@ void VecLifter::slide(StringRef base, StringRef form) {
 void VecLifter::gather(StringRef form) {
   unsigned w = t.sew;
   int vd = vreg(0), vs2 = vreg(1);
-  bool vv = form == "VV";
+  bool ei16 = form == "EI16"; // vrgatherei16.vv: 16-bit indices
+  bool vv = form == "VV" || ei16;
   int vs1 = vv ? vreg(2) : 0;
   bool m = masked(3);
   mk = m;
+  // The index EEW and EMUL (vrgatherei16: EMUL = 16 / SEW * LMUL).
+  unsigned iw = ei16 ? 16 : w;
+  int il = ei16 ? t.lmul + int(llvm::Log2_32(16)) - int(llvm::Log2_32(w))
+                : t.lmul;
+  need(il >= -3 && il <= 3, "index EMUL out of range");
+  if (!ok)
+    return;
   align(vd, t.lmul);
   src(vs2, t.lmul);
   if (vv)
-    src(vs1, t.lmul);
-  need(vd != vs2 && (!vv || vd != vs1), "overlapping groups");
+    src(vs1, il);
+  need(!overlapped(vd, int(regsOf(t.lmul)), vs2, int(regsOf(t.lmul))) &&
+           (!vv || !overlapped(vd, int(regsOf(t.lmul)), vs1, int(regsOf(il)))),
+       "overlapping groups");
   vmOk(m, vd);
   if (!ok)
     return;
@@ -916,7 +964,209 @@ void VecLifter::gather(StringRef form) {
   };
   Value x = vv ? Value() : pick(uscalar(2));
   write(vd, w, t.lmul, m,
-        [&](unsigned i) { return vv ? pick(elem(vs1, w, i)) : x; });
+        [&](unsigned i) { return vv ? pick(elem(vs1, iw, i)) : x; });
+}
+
+void VecLifter::carry(StringRef base, StringRef form) {
+  // vadc/vsbc vd, vs2, vs1|rs1|imm, v0: sum (difference) with the carry
+  // (borrow) from v0; vmadc/vmsbc: the carry (borrow) out as a mask, with
+  // v0 as carry in for the *M forms.
+  unsigned w = t.sew;
+  bool toMask = base == "VMADC" || base == "VMSBC";
+  bool subtract = base == "VSBC" || base == "VMSBC";
+  bool cin = form.ends_with("M");
+  bool vv = form.starts_with("VV");
+  int vd = vreg(0), vs2 = vreg(1);
+  int vs1 = vv ? vreg(2) : 0;
+  // (QEMU allows the sources to overlap v0, the carry in.)
+  if (toMask) {
+    checkMS(vd, vs2);
+    if (vv) {
+      src(vs1, t.lmul);
+      if (vd != vs1)
+        noOver(vd, 0, vs1, t.lmul);
+    }
+  } else {
+    need(vd != 0, "destination v0");
+    align(vd, t.lmul);
+    src(vs2, t.lmul);
+    if (vv)
+      src(vs1, t.lmul);
+  }
+  if (!ok)
+    return;
+  Value x = vv ? Value() : scalar(2, w);
+  auto wide = [&](unsigned i) {
+    Value a = s.zext(w + 1, bodyElem(vs2, w, i));
+    Value b = s.zext(w + 1, vv ? bodyElem(vs1, w, i) : x);
+    Value c = cin ? s.zext(w + 1, maskBit(i)) : s.cst(0, w + 1);
+    return subtract ? s.sub(s.sub(a, b), c) : s.add(s.add(a, b), c);
+  };
+  if (toMask)
+    return writeMask(vd, false,
+                     [&](unsigned i) { return s.slice(wide(i), w, 1); });
+  write(vd, w, t.lmul, false,
+        [&](unsigned i) { return s.trunc(w, wide(i)); });
+}
+
+void VecLifter::maskScan(StringRef name) {
+  // viota.m vd, vs2: the count of set vs2 bits at active indices below i;
+  // vmsbf/vmsif/vmsof.m: the bits before / up to / at the first set bit
+  // of vs2 among the active elements.
+  int vd = vreg(0), vs2 = vreg(1);
+  bool m = masked(2);
+  bool iota = name == "VIOTA_M";
+  vmOk(m, vd);
+  if (iota) {
+    align(vd, t.lmul);
+    noOver(vd, t.lmul, vs2, 0);
+  } else {
+    need(vd != vs2, "destination overlaps the source");
+  }
+  if (!ok)
+    return;
+  auto bit = [&](unsigned j) { return bodyElem(vs2, 1, j); };
+  if (iota) {
+    unsigned w = t.sew;
+    llvm::SmallVector<Value> before; // before[i]: the count below i
+    Value sum = s.cst(0, w);
+    for (unsigned i = 0; i < vlmax; ++i) {
+      before.push_back(sum);
+      Value c = s.zext(w, bit(i));
+      if (m)
+        c = s.and_(c, s.zext(w, maskBit(i)));
+      sum = s.add(sum, c);
+    }
+    return write(vd, w, t.lmul, m, [&](unsigned i) { return before[i]; });
+  }
+  llvm::SmallVector<Value> none; // none[i]: no active set bit below i
+  Value found = s.cst(0, 1);
+  for (unsigned i = 0; i < vlmax; ++i) {
+    none.push_back(s.not_(found));
+    Value hit = s.and_(bit(i), active(i, m));
+    found = s.or_(found, hit);
+  }
+  writeMask(vd, m, [&](unsigned i) {
+    if (name == "VMSBF_M")
+      return s.and_(none[i], s.not_(bit(i)));
+    if (name == "VMSIF_M")
+      return none[i];
+    return s.and_(none[i], bit(i)); // VMSOF_M
+  });
+}
+
+void VecLifter::compress() {
+  // vcompress.vm vd, vs2, vs1: the vs2 elements whose vs1 bit is set
+  // (below vl) packed to the front of vd; the rest of vd is tail.
+  unsigned w = t.sew;
+  int vd = vreg(0), vs2 = vreg(1), vs1 = vreg(2);
+  align(vd, t.lmul);
+  src(vs2, t.lmul);
+  need(!overlapped(vd, int(regsOf(t.lmul)), vs2, int(regsOf(t.lmul))),
+       "overlapping groups");
+  noOver(vd, t.lmul, vs1, 0);
+  if (!ok)
+    return;
+  // pos[j]: where element j goes (the count of selected elements below j).
+  llvm::SmallVector<Value> sel, pos;
+  Value cnt = s.cst(0, 64);
+  for (unsigned j = 0; j < vlmax; ++j) {
+    Value b = s.and_(s.slice(s.state.v[vs1], j, 1),
+                     s.ult(s.cst(j, 64), vl()));
+    sel.push_back(b);
+    pos.push_back(cnt);
+    cnt = s.add(cnt, s.zext(64, b));
+  }
+  unsigned regs = regsOf(t.lmul), total = regs * kVlen / w;
+  if (unsigned(vd) + regs > kNumVRegs)
+    return s.fail("vector register group out of range");
+  llvm::SmallVector<Value> parts;
+  Value ones = s.cst(-1, w);
+  for (unsigned k = 0; k < total; ++k) {
+    Value old = elem(vd, w, k);
+    Value v = t.ta ? ones : old; // tail: from the count on
+    for (unsigned j = k; j < vlmax; ++j) // element j lands at k <= j
+      v = s.select(s.and_(sel[j], s.eq(pos[j], s.cst(k, 64))),
+                   bodyElem(vs2, w, j), v);
+    parts.push_back(s.select(vlZero(), old, v));
+  }
+  setRegs(vd, regs, s.concatParts(parts));
+}
+
+Value VecLifter::estimate7(Value a, bool rsqrt) {
+  unsigned w = s.widthOf(a);
+  unsigned e = w == 64 ? 11 : w == 32 ? 8 : 5, f = w - e - 1;
+  int64_t bias = (int64_t(1) << (e - 1)) - 1;
+  Value sign = s.slice(a, w - 1, 1);
+  Value expF = s.zext(64, s.slice(a, f, e));
+  Value fracW = s.slice(a, 0, f);
+  Value frac = s.zext(64, fracW);
+  Value zeroExp = s.eq(expF, s.cst(0, 64));
+  Value zeroFrac = s.eq(frac, s.cst(0, 64));
+  Value expOnes = s.eq(expF, s.cst((1 << e) - 1, 64));
+  Value isZero = s.and_(zeroExp, zeroFrac);
+  Value isInf = s.and_(expOnes, zeroFrac);
+  Value isNan = s.and_(expOnes, s.not_(zeroFrac));
+  // Subnormals normalized: exp = -(leading zeros), the fraction shifted
+  // past its leading one.
+  Value isSub = s.and_(zeroExp, s.not_(zeroFrac));
+  Value lz = s.zext(64, s.ctlz(fracW));
+  Value fmask = s.cst((int64_t(1) << f) - 1, 64);
+  Value nfrac =
+      s.and_(s.shl(frac, s.add(lz, s.cst(1, 64))), fmask);
+  Value exp = s.select(isSub, s.sub(s.cst(0, 64), lz), expF);
+  Value fr = s.select(isSub, nfrac, frac);
+  // The table as one 1024-bit constant, entry k at bits [8k, 8k + 8).
+  llvm::APInt tbits(1024, 0);
+  for (unsigned k = 0; k < 128; ++k)
+    tbits.insertBits(uint64_t(rsqrt ? kRsqrt7[k] : kRec7[k]), 8 * k, 8);
+  auto lookup = [&](Value idx) {
+    Value sh = s.zext(1024, s.mul(idx, s.cst(8, 64)));
+    return s.zext(64, s.trunc(8, s.lshr(s.cst(tbits), sh)));
+  };
+  Value signW = s.shl(s.zext(w, sign), s.cst(w - 1, w));
+  Value expAll = s.cst(((int64_t(1) << e) - 1) << f, w);
+  Value inf = s.or_(signW, expAll);
+  Value zero = signW;
+  auto pack = [&](Value oexp, Value ofrac) {
+    Value v = s.or_(s.shl(oexp, s.cst(f, 64)), s.and_(ofrac, fmask));
+    return s.or_(signW, s.trunc(w, v));
+  };
+  if (rsqrt) {
+    Value idx = s.or_(s.shl(s.and_(exp, s.cst(1, 64)), s.cst(6, 64)),
+                      s.lshr(fr, s.cst(f - 6, 64)));
+    Value ofrac = s.shl(lookup(idx), s.cst(f - 7, 64));
+    Value oexp = s.lshr(s.sub(s.cst(3 * bias - 1, 64), exp), s.cst(1, 64));
+    Value r = pack(oexp, ofrac);
+    Value cnan = s.canonNaN(w);
+    r = s.select(isInf, zero, r);             // +inf -> +0
+    r = s.select(sign, cnan, r);              // negative -> NaN
+    r = s.select(isZero, inf, r);             // +-0 -> +-inf
+    return s.select(isNan, cnan, r);
+  }
+  Value idx = s.lshr(fr, s.cst(f - 7, 64));
+  Value ofrac = s.shl(lookup(idx), s.cst(f - 7, 64));
+  Value oexp = s.sub(s.cst(2 * bias - 1, 64), exp);
+  // A subnormal result: the leading one shifted in (twice for -1).
+  Value e0 = s.eq(oexp, s.cst(0, 64)), em1 = s.eq(oexp, s.cst(-1, 64));
+  Value sfrac = s.or_(s.lshr(ofrac, s.cst(1, 64)),
+                      s.cst(int64_t(1) << (f - 1), 64));
+  sfrac = s.select(em1, s.lshr(sfrac, s.cst(1, 64)), sfrac);
+  ofrac = s.select(s.or_(e0, em1), sfrac, ofrac);
+  oexp = s.select(em1, s.cst(0, 64), oexp);
+  Value r = pack(oexp, ofrac);
+  // Tiny subnormals overflow: the largest finite value or infinity by the
+  // rounding mode (RTZ; RDN for positive, RUP for negative: the largest).
+  Value frm = s.state.frm;
+  Value toMax = s.or_(
+      s.eq(frm, s.cst(1, 64)),
+      s.or_(s.and_(s.eq(frm, s.cst(2, 64)), s.not_(sign)),
+            s.and_(s.eq(frm, s.cst(3, 64)), sign)));
+  Value big = s.select(toMax, s.sub(inf, s.cst(1, w)), inf);
+  r = s.select(s.and_(isSub, s.ult(s.cst(1, 64), lz)), big, r); // lz >= 2
+  r = s.select(isInf, zero, r);  // +-inf -> +-0
+  r = s.select(isZero, inf, r);  // +-0 -> +-inf
+  return s.select(isNan, s.canonNaN(w), r);
 }
 
 void VecLifter::reduction(StringRef base) {
@@ -1078,6 +1328,8 @@ void VecLifter::fpUnary(StringRef base) {
     Value a = bodyElem(vs2, w, i);
     if (base == "VFSQRT")
       return s.fsqrtR(a, SemBuilder::kRmDyn);
+    if (base == "VFREC7" || base == "VFRSQRT7")
+      return estimate7(a, base == "VFRSQRT7");
     return s.trunc(w, s.fclass(a));
   });
 }

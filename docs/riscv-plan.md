@@ -131,15 +131,22 @@ passes.
     and one rounding at 2*SEW), FP conversions (single, widening and
     narrowing, the RTZ forms, round-to-odd from the round-to-nearest result),
     FP reductions (sums in element order as QEMU, min/max, widening sums),
-    vfslide1up/down (added after the V7 commit; the arithmetic assumes RNE
+    vfslide1up/down, vfrec7/vfrsqrt7 (the specification's tables and
+    algorithm, incl. the frm-dependent overflow of tiny subnormals),
+    add-with-carry (vadc/vsbc/vmadc/vmsbc), viota, vmsbf/vmsif/vmsof,
+    vcompress, vrgatherei16 (added after the V7 commit; the arithmetic assumes RNE
     for the dynamic mode as the scalar instructions do, conversions honour
     frm exactly), loads and stores: unit-stride
     (incl. fault-only-first as a plain load), strided, indexed, segment
     (nf 2-8), mask (vlm/vsm), whole-register; vmv<n>r.
   - Not modelled: vsetvl (vtype in a register), fixed-point/saturating
-    arithmetic (needs vxrm/vxsat), vfrec7/vfrsqrt7 (the spec's tables),
-    add-with-carry, vcompress, viota, vmsbf/vmsif/vmsof, vtype's altfmt bit,
-    the BF16 and matrix/dot extensions. Loads read every element
+    arithmetic (needs vxrm/vxsat), vtype's altfmt bit, the BF16 and
+    matrix/dot extensions.
+  - Return types: a function that returns nothing but leaves its first
+    pointer argument advanced in a0 (the usual vectorized `void` loop)
+    shows an i64 result, as on AArch64. Inside the function this cannot be
+    told from `char *skip(char *p)` returning the advanced pointer;
+    deciding it needs the callers (does any read a0 after the call). Loads read every element
     below VLMAX (fault suppression of inactive elements not modelled, as
     for x86 masked loads).
   - Validation: forms against `qemu-riscv64`/`qemu-riscv32 -cpu
@@ -181,7 +188,8 @@ Open:
   0. Conversions and `fround` honour every mode exactly.
 - Millicode prologues (`-msave-restore`, `__riscv_save_N`) are lifted
   through as jumps that write t0, not recognised as prologue helpers.
-- RVV: the items under "Not modelled" above; VLEN is fixed at 128 (no
+- RVV: the items under "Not modelled" above; `void` for functions that
+  leave a0 as scratch (needs the callers, see V7); VLEN is fixed at 128 (no
   `--vlen` option yet: code that reads vlenb gets 16).
 
 ## Goal

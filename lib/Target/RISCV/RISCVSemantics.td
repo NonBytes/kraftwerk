@@ -346,7 +346,15 @@ def : Sem<[
   "VFNCVT_XU_F_W", "VFNCVT_X_F_W", "VFNCVT_RTZ_XU_F_W", "VFNCVT_RTZ_X_F_W",
   "VFNCVT_F_XU_W", "VFNCVT_F_X_W", "VFNCVT_F_F_W", "VFNCVT_ROD_F_F_W",
   "VFREDOSUM_VS", "VFREDUSUM_VS", "VFREDMIN_VS", "VFREDMAX_VS",
-  "VFWREDOSUM_VS", "VFWREDUSUM_VS", "VFSLIDE1UP_VF", "VFSLIDE1DOWN_VF"
+  "VFWREDOSUM_VS", "VFWREDUSUM_VS", "VFSLIDE1UP_VF", "VFSLIDE1DOWN_VF", "VFREC7_V", "VFRSQRT7_V"
+], [(vec)]>;
+
+// Add-with-carry, mask scans, compress, 16-bit-index gather.
+def : Sem<[
+  "VADC_VVM", "VADC_VXM", "VADC_VIM", "VSBC_VVM", "VSBC_VXM", "VMADC_VVM",
+  "VMADC_VXM", "VMADC_VIM", "VMADC_VV", "VMADC_VX", "VMADC_VI", "VMSBC_VVM",
+  "VMSBC_VXM", "VMSBC_VV", "VMSBC_VX", "VIOTA_M", "VMSBF_M", "VMSIF_M",
+  "VMSOF_M", "VCOMPRESS_VM", "VRGATHEREI16_VV"
 ], [(vec)]>;
 
 // Segment loads and stores (nf fields per element).
