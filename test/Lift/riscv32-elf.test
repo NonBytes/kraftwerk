@@ -1,0 +1,29 @@
+# RV32 ELF (ELF32, RELA): glibc-style _start, whose `call load_gp` relaxes
+# to c.jal (RV32 only), found in a stripped static binary with the global
+# pointer from load_gp; gp-relative globals as constant addresses; PLT
+# entries (auipc t3; lw t3; jalr t1, t3) named after their imports.
+# REQUIRES: riscv, riscv-cross
+# RUN: clang --target=riscv32-linux-gnu -march=rv32gc -nostdlib -static -fuse-ld=lld -Wl,--relax-gp %S/../Inputs/riscv/glibc-start32.s -o %t.glibc
+# RUN: llvm-strip %t.glibc -o %t.stripped
+# RUN: llvm-objdump -d %t.glibc | FileCheck %s --check-prefix=CJAL
+# CJAL: <_start>:
+# CJAL-NEXT: {{[0-9a-f]+}}: {{[0-9a-f][0-9a-f][0-9a-f][0-9a-f]}} jal {{.*}}<load_gp>
+# RUN: kraftwerk-lift %t.stripped --list-functions | FileCheck %s --check-prefix=GLIBC
+# GLIBC-DAG: _start
+# GLIBC-DAG: load_gp
+# GLIBC-DAG: main
+# RUN: kraftwerk-lift %t.glibc --func=main_impl --abi=ilp32d -O | FileCheck %s --check-prefix=GP
+# GP: %[[A:.*]] = arith.constant 74092 : i64
+# GP: mach.load %{{.*}}[%[[A]]] : i32
+# RUN: kraftwerk-difftest %t.stripped --trials=20 --func=main | FileCheck %s --check-prefix=PASS
+# PASS: PASS
+
+# RUN: clang --target=riscv32-linux-gnu -march=rv32gc -O2 -fPIC -shared -nostdlib -fuse-ld=lld %S/../Inputs/riscv/ext-lib.c -o %t.lib.so
+# RUN: clang --target=riscv32-linux-gnu -march=rv32gc -O2 -nostdlib -fuse-ld=lld -Wl,-e,use_ext %S/../Inputs/riscv/ext-app.c %t.lib.so -o %t.app
+# RUN: rm -f %t.app.kraftwerk.db
+# RUN: kraftwerk-lift %t.app --list-functions | FileCheck %s --check-prefix=PLT
+# PLT-DAG: use_ext
+# PLT-DAG: ext_fn
+# RUN: kraftwerk-server %t.app --tool=disassemble --tool-args='{"addr":"use_ext","count":12}' | FileCheck %s --check-prefix=CALL
+# CALL: jal 0x{{[0-9a-f]+}} ; ext_fn
+# CALL: jal 0x{{[0-9a-f]+}} ; ext_fn

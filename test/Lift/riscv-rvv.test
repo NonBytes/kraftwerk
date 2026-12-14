@@ -1,0 +1,41 @@
+# RVV 1.0 (VLEN = 128). Vectorized loops end to end: the lifted functions
+# (LLVM IR with state wrappers) run on the host and must agree with the same
+# C compiled for the host, for 23 sizes each (rvv-driver.c).
+# REQUIRES: riscv, riscv-cross
+# RUN: %clang-rvv %S/../Inputs/riscv/rvv.c -o %t
+# RUN: kraftwerk-lift %t --func=vadd_i32 --func=sum_i32 --func=count_eq \
+# RUN:   --func=max_i16 --func=widen_sum --func=saxpy_i32 --func=clamp_u8 \
+# RUN:   --func=split_i16 --func=reverse_i32 --func=every3_i32 \
+# RUN:   --func=narrow_u16 --func=select_i64 --emit=llvm --state-wrapper -O \
+# RUN:   > %t.ll
+# RUN: clang -O1 -w %t.ll %S/../Inputs/riscv/rvv-driver.c \
+# RUN:   -I %S/../Inputs/riscv -o %t.run
+# RUN: %t.run | FileCheck %s --check-prefix=E2E
+# E2E: ok 276
+
+# The vector registers are no parameters: agnostic elements are ones, not
+# the old register contents.
+# RUN: rm -f %t.kraftwerk.db
+# RUN: kraftwerk-server %t --tool=lift \
+# RUN:   --tool-args='{"addr":"vadd_i32","abi":"lp64d","view":"c"}' \
+# RUN:   | FileCheck %s --check-prefix=SIG
+# SIG: C signature: i64 vadd_i32(a0, a1, a2, a3)
+
+# The vtype dataflow: paths that agree on vtype lift (vl stays dynamic);
+# disagreeing paths, a call in between or no vsetvli at all are refused.
+# RUN: clang --target=riscv64-linux-gnu -march=rv64gcv -nostdlib -static \
+# RUN:   -fuse-ld=lld -Wl,-e,0 %S/../Inputs/riscv/rvv-vtype.s -o %t.vt
+# RUN: kraftwerk-lift %t.vt --func=same -O | FileCheck %s --check-prefix=SAME
+# SAME: func.func @same
+# RUN: not kraftwerk-lift %t.vt --func=novtype 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=UNKNOWN
+# RUN: not kraftwerk-lift %t.vt --func=mixed 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=UNKNOWN
+# RUN: not kraftwerk-lift %t.vt --func=aftercall 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=UNKNOWN
+# UNKNOWN: cannot lift 'vadd.vv v8, v8, v9': vtype unknown here
+# RUN: rm -f %t.vt.kraftwerk.db
+# RUN: kraftwerk-server %t.vt --tool=lift \
+# RUN:   --tool-args='{"addr":"vlenb_bytes","abi":"lp64d","view":"c"}' \
+# RUN:   | FileCheck %s --check-prefix=VLENB
+# VLENB: return 0x10;

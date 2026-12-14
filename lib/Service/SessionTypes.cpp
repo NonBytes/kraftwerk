@@ -103,7 +103,7 @@ const TypeLibrary *platformLibrary(const BinaryImage &img) {
   std::string bname = name + "-builtins";
   if (const TypeLibrary *lib = TypeLibrary::get(bname))
     return lib;
-  bool p32 = img.arch() == BinaryImage::Arch::X86_32 || img.arch() == BinaryImage::Arch::ARM;
+  bool p32 = img.pointerBytes() == 4;
   bool longIs8 = !p32 && !img.isPE();
   auto [plat, arch] = llvm::StringRef(name).split('-');
   std::string text = "{\"kind\":\"header\",\"arch\":\"" + arch.str() +

@@ -234,8 +234,7 @@ std::string itaniumName(llvm::StringRef mangled, llvm::StringRef prefix) {
 
 void itanium(const BinaryImage &img, std::vector<RttiClass> &out) {
   Reader rd{img,
-            img.arch() == BinaryImage::Arch::X86_32 || img.arch() == BinaryImage::Arch::ARM ? 4u
-                                                                                             : 8u,
+            img.pointerBytes(),
             0};
   const unsigned pb = rd.pb;
   std::map<std::string, RttiClass> byName;

@@ -77,6 +77,8 @@
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Target/TargetOptions.h"
 #include "llvm/TargetParser/Triple.h"
+#include "llvm/Transforms/InstCombine/InstCombine.h"
+#include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/ValueMapper.h"
@@ -541,7 +543,7 @@ void argRegs(x86::Convention conv, std::vector<unsigned> &intArgs,
 }
 
 /// The special state values a C wrapper reads from globals (x86 fs/gs
-/// bases, AArch64 tpidr_el0), in fsGlobal/gsGlobal order, and their names.
+/// bases, AArch64 tpidr_el0, RISC-V tp), in fsGlobal/gsGlobal order, and their names.
 std::vector<std::pair<unsigned, const char *>>
 specialValues(const common::ArchInfo &a) {
   if (a.arch == common::Arch::AArch64)
@@ -550,6 +552,8 @@ specialValues(const common::ArchInfo &a) {
     return {{61, "__kraftwerk_tpidruro"}};
   if (a.arch == common::Arch::BPF)
     return {};
+  if (a.isRiscv())
+    return {{3, "__kraftwerk_tp"}}; // x4
   return {{38, "__kraftwerk_fsbase"}, {39, "__kraftwerk_gsbase"}};
 }
 
@@ -1250,6 +1254,31 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       // the operation that produces r0, or from the high half of the value
       // whose low half is r0 (umull, adds/adc, subs/sbc).
       Operation *loDef = peelExt(lo).getDefiningOp();
+      // RISC-V has no flags: the carry is sltu of the low result against an
+      // addend, the borrow sltu of the subtraction's operands, and the high
+      // product mulhu of the low product's operands (all at 32 bits).
+      auto strip = [](Value v) {
+        for (;;) {
+          Operation *d = v.getDefiningOp();
+          if (auto sl = dyn_cast_or_null<mach::SliceOp>(d);
+              sl && sl.getOffset() == 0)
+            v = sl.getInput();
+          else if (isa_and_nonnull<arith::ExtUIOp, arith::TruncIOp>(d))
+            v = d->getOperand(0);
+          else
+            return v;
+        }
+      };
+      Value loCore = strip(lo);
+      Operation *loOp = loCore.getDefiningOp();
+      auto sameOperands = [&](Operation *d) {
+        if (!loOp || loOp->getNumOperands() != 2 || d->getNumOperands() != 2)
+          return false;
+        Value a = strip(d->getOperand(0)), b = strip(d->getOperand(1));
+        Value p = strip(loOp->getOperand(0)), q = strip(loOp->getOperand(1));
+        return (a == p && b == q) || (a == q && b == p);
+      };
+      const bool rvCarry = arch->isRiscv();
       bool found = false;
       llvm::SmallVector<std::pair<Value, unsigned>> work{{hi, 0}};
       llvm::DenseSet<Value> seenV;
@@ -1269,6 +1298,19 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
             llvm::equal(loDef->getOperands(), fl->getOperands())) {
           found = true;
           break;
+        }
+        if (rvCarry) {
+          if (auto c = dyn_cast<arith::CmpIOp>(d);
+              c && c.getPredicate() == arith::CmpIPredicate::ult &&
+              (strip(c.getLhs()) == loCore || sameOperands(d))) {
+            found = true;
+            break;
+          }
+          if (isa<arith::MulUIExtendedOp, arith::MulSIExtendedOp>(d) &&
+              cast<OpResult>(v).getResultNumber() == 1 && sameOperands(d)) {
+            found = true;
+            break;
+          }
         }
         for (Value o : d->getOperands())
           work.push_back({o, depth + 1});
@@ -1334,6 +1376,15 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
           work.push_back({ins.getValue(), depth + 1});
         continue;
       }
+      // A NaN-boxed single (RISC-V): the value with all ones above it.
+      if (auto cat = dyn_cast<mach::ConcatOp>(d);
+          cat && arch->isRiscv()) {
+        APInt k;
+        if (cat.getParts().size() == 2 &&
+            matchPattern(cat.getParts()[1], m_ConstantInt(&k)) && k.isAllOnes())
+          work.push_back({cat.getParts()[0], depth + 1});
+        continue;
+      }
       if (isa<arith::BitcastOp, arith::ExtUIOp, arith::TruncIOp, mach::SliceOp,
               mach::BitcastOp>(d)) {
         work.push_back({d->getOperand(0), depth + 1});
@@ -1356,6 +1407,37 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
         computed = true;
     });
     if (computed)
+      sig.returnsRax = false;
+  }
+  // RISC-V code builds FP constants in an integer register (`li a0, K;
+  // fmv.d.x fa5, a0`), so a0 often holds a scratch value at the return of
+  // a function whose result is in fa0. When every path returns a value
+  // computed by FP code in fa0 and a0 is only scratch there (a constant,
+  // or a value something else in the function uses too), the result is
+  // fa0.
+  if (sig.returnsRax && kFpRet != ~0u &&
+      arch->isRiscv()) {
+    bool all = true, any = false;
+    Value entryF = entry.getArgument(kFpRet);
+    fn.walk([&](func::ReturnOp ret) {
+      if (ret.getNumOperands() != kNumStateValues) {
+        all = false;
+        return;
+      }
+      any = true;
+      Value f = ret.getOperand(kFpRet), r = ret.getOperand(kRet);
+      if (f == entryF || !fpWidth(f)) {
+        all = false;
+        return;
+      }
+      bool scratch = matchPattern(r, m_Constant()) ||
+                     llvm::any_of(r.getUsers(), [](Operation *u) {
+                       return !isa<func::ReturnOp>(u);
+                     });
+      if (!scratch)
+        all = false;
+    });
+    if (all && any)
       sig.returnsRax = false;
   }
   if (!sig.returnsRax && kFpRet != ~0u) {
@@ -2645,6 +2727,8 @@ bool addCWrapper(llvm::Module &m, const std::string &name,
       arch.arch == common::Arch::AArch64  ? x86::Convention::AAPCS64
       : arch.arch == common::Arch::X86_32 ? x86::Convention::Cdecl
       : arch.arch == common::Arch::BPF    ? x86::Convention::EBPF
+      : arch.arch == common::Arch::RISCV64 ? x86::Convention::LP64D
+      : arch.arch == common::Arch::RISCV32 ? x86::Convention::ILP32D
       : arch.arch == common::Arch::ARM
           ? (sig.returnsFP ? x86::Convention::AAPCSVFP : x86::Convention::AAPCS)
           : x86::Convention::SysV);
@@ -3540,7 +3624,8 @@ unsigned nameCodeTargets(llvm::Function &f, const BinaryImage &image,
   // A code address used as a value: stored (a callback in a structure or
   // on the stack), passed or returned: the function there, `&sub_X`.
   const unsigned pbits = image.arch() == BinaryImage::Arch::X86_64 ||
-                                 image.arch() == BinaryImage::Arch::AArch64
+                                 image.arch() == BinaryImage::Arch::AArch64 ||
+                                 image.arch() == BinaryImage::Arch::RISCV64
                              ? 64u
                              : 32u;
   auto asFunction = [&](llvm::Use &u) {
@@ -3746,7 +3831,8 @@ unsigned nameDataGlobals(llvm::Function &f, const BinaryImage &image, const Prot
   // descriptors, the user's names) used as a value: stored (an object's
   // vftable pointer), returned or passed.
   const unsigned pbits = image.arch() == BinaryImage::Arch::X86_64 ||
-                                 image.arch() == BinaryImage::Arch::AArch64
+                                 image.arch() == BinaryImage::Arch::AArch64 ||
+                                 image.arch() == BinaryImage::Arch::RISCV64
                              ? 64u
                              : 32u;
   auto namedData = [&](uint64_t a) {
@@ -5518,6 +5604,89 @@ std::optional<std::vector<std::string>> dropUnusedParams(llvm::Module &m,
 }
 
 
+/// RISC-V: 64-bit FP-register parameters (arguments `boxed`) read as a
+/// double (`bitcast i64 to double`) or as a NaN-boxed float (the check
+/// `icmp ugt %fa, 0xfffffffeffffffff` and `trunc to i32`) become double or
+/// float parameters; the register value is rebuilt from them (the float
+/// NaN-boxed), and InstCombine folds the box check away. Returns how many
+/// were retyped.
+unsigned retypeBoxedFPParams(llvm::Module &m, const std::string &name,
+                             const std::set<unsigned> &boxed) {
+  llvm::Function *f = m.getFunction(name);
+  if (!f || f->isDeclaration() || boxed.empty())
+    return 0;
+  llvm::LLVMContext &ctx = m.getContext();
+  std::vector<llvm::Type *> types;
+  std::vector<llvm::Type *> fpOf(f->arg_size(), nullptr);
+  unsigned changed = 0;
+  for (llvm::Argument &a : f->args()) {
+    llvm::Type *nt = a.getType();
+    if (boxed.count(a.getArgNo()) && a.getType()->isIntegerTy(64)) {
+      bool isFloat = false, isDouble = false;
+      for (llvm::User *u : a.users()) {
+        llvm::ConstantInt *k = nullptr;
+        if (auto *c = llvm::dyn_cast<llvm::ICmpInst>(u))
+          k = llvm::dyn_cast<llvm::ConstantInt>(c->getOperand(1));
+        if (k && k->getZExtValue() == 0xfffffffeffffffffull)
+          isFloat = true;
+        if (auto *bc = llvm::dyn_cast<llvm::BitCastInst>(u);
+            bc && bc->getType()->isDoubleTy())
+          isDouble = true;
+      }
+      if (isFloat != isDouble) {
+        nt = isFloat ? llvm::Type::getFloatTy(ctx) : llvm::Type::getDoubleTy(ctx);
+        fpOf[a.getArgNo()] = nt;
+        ++changed;
+      }
+    }
+    types.push_back(nt);
+  }
+  if (!changed)
+    return 0;
+  auto *nf = llvm::Function::Create(
+      llvm::FunctionType::get(f->getReturnType(), types, false),
+      f->getLinkage(), "", &m);
+  nf->copyAttributesFrom(f);
+  nf->setAttributes(llvm::AttributeList());
+  nf->setSubprogram(f->getSubprogram());
+  f->setSubprogram(nullptr);
+  nf->splice(nf->begin(), f);
+  llvm::IRBuilder<> b(&*nf->getEntryBlock().getFirstInsertionPt());
+  for (llvm::Argument &a : f->args()) {
+    llvm::Argument *na = nf->getArg(a.getArgNo());
+    na->setName(a.getName());
+    llvm::Value *v = na;
+    if (llvm::Type *t = fpOf[a.getArgNo()]) {
+      if (t->isFloatTy())
+        v = b.CreateOr(b.CreateZExt(b.CreateBitCast(na, b.getInt32Ty()),
+                                    b.getInt64Ty()),
+                       b.getInt64(0xffffffff00000000ull));
+      else
+        v = b.CreateBitCast(na, b.getInt64Ty());
+    }
+    a.replaceAllUsesWith(v);
+  }
+  f->eraseFromParent();
+  nf->setName(name);
+  // Fold the rebuilt register values into their uses.
+  llvm::PassBuilder pb;
+  llvm::LoopAnalysisManager lam;
+  llvm::FunctionAnalysisManager fam;
+  llvm::CGSCCAnalysisManager cgam;
+  llvm::ModuleAnalysisManager mam;
+  pb.registerModuleAnalyses(mam);
+  pb.registerCGSCCAnalyses(cgam);
+  pb.registerFunctionAnalyses(fam);
+  pb.registerLoopAnalyses(lam);
+  pb.crossRegisterProxies(lam, fam, cgam, mam);
+  llvm::FunctionPassManager fpm;
+  fpm.addPass(llvm::InstCombinePass());
+  fpm.addPass(llvm::SimplifyCFGPass());
+  fpm.addPass(llvm::InstCombinePass());
+  fpm.run(*nf, fam);
+  return changed;
+}
+
 /// C view: vector-register parameters the function only reads as a float
 /// or double (`bitcast (trunc i128 %xmm0 to i64) to double`) become float
 /// or double parameters. Returns how many were retyped.
@@ -5874,15 +6043,8 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
       res.error = "unknown calling convention '" + req.abi + "'";
       return finish();
     }
-    common::Arch ia = image.arch() == BinaryImage::Arch::AArch64
-                          ? common::Arch::AArch64
-                      : image.arch() == BinaryImage::Arch::ARM
-                          ? common::Arch::ARM
-                      : image.arch() == BinaryImage::Arch::BPF
-                          ? common::Arch::BPF
-                      : image.arch() == BinaryImage::Arch::X86_32
-                          ? common::Arch::X86_32
-                          : common::Arch::X86_64;
+    common::Arch ia =
+        common::archOfImage(image.arch()).value_or(common::Arch::X86_64);
     if (auto ca = common::conventionArch(*conv); ca && *ca != ia) {
       res.error = "calling convention '" + req.abi + "' does not belong to " +
                   common::archInfo(ia).name.str() + " code";
@@ -6124,6 +6286,15 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
   if (req.wantLLVMOpt && optMod) {
     if (csig && conv && *conv != x86::Convention::None) {
       retypeFPParams(*optMod, name);
+      if (BinaryImage::isRiscv(image.arch())) {
+        ConventionInfo ci = common::conventionInfo(
+            *conv, *common::archOfImage(image.arch()));
+        std::set<unsigned> boxed;
+        for (unsigned j = 0; j < csig->params.size(); ++j)
+          if (llvm::is_contained(ci.fpArgs, csig->params[j]))
+            boxed.insert(j);
+        retypeBoxedFPParams(*optMod, name, boxed);
+      }
       pointerParamGEPs(*optMod, name, csig->paramTypes, PrototypeDB::forImage(image));
       // The entry stack pointer in the C view's frame (addCWrapper).
       unsigned push = image.arch() == BinaryImage::Arch::X86_64 ? 8

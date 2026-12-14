@@ -35,7 +35,14 @@ class MiniDump;
 /// ELF, PE/COFF and Mach-O through llvm::object.
 class BinaryImage {
 public:
-  enum class Arch { X86_64, AArch64, Unknown, X86_32, ARM, BPF };
+  enum class Arch { X86_64, AArch64, Unknown, X86_32, ARM, BPF, RISCV64, RISCV32 };
+
+  /// Bytes of an address of `a` (4 on i386, ARMv7 and RV32).
+  static unsigned pointerBytes(Arch a) {
+    return a == Arch::X86_32 || a == Arch::ARM || a == Arch::RISCV32 ? 4 : 8;
+  }
+  /// RV64 or RV32.
+  static bool isRiscv(Arch a) { return a == Arch::RISCV64 || a == Arch::RISCV32; }
 
   struct Segment {
     uint64_t addr = 0;
@@ -59,6 +66,7 @@ public:
                                Arch arch = Arch::X86_64);
 
   Arch arch() const { return archKind; }
+  unsigned pointerBytes() const { return pointerBytes(archKind); }
   /// BPF: big-endian (`bpfeb`) vs little-endian (`bpfel`).
   bool isBigEndian() const { return bpfBigEndian; }
   /// Raw `.BTF` / `.BTF.ext` section bytes (eBPF ELF objects, when present).
@@ -100,6 +108,15 @@ public:
   bool isThumb(uint64_t addr) const;
   /// ARM: the ELF header says hard-float (EF_ARM_ABI_FLOAT_HARD).
   bool armHardFloat() const { return hardFloat; }
+  /// RISC-V soft-float ABI (LP64, ILP32) from e_flags.
+  bool riscvSoftFloat() const {
+    return isRiscv(archKind) && !hardFloat;
+  }
+  /// RISC-V: the value of gp (x3) that linker relaxation assumed, from the
+  /// `__global_pointer$` symbol or else from the `la gp` that glibc's
+  /// `_start` runs (load_gp); none if neither is found (shared objects do
+  /// not use gp-relative addressing).
+  std::optional<uint64_t> riscvGlobalPointer() const { return rvGp; }
   void markThumb(uint64_t addr) { thumbStarts.insert(addr); }
   /// ARM: the instruction set a direct branch or call implies for its
   /// target (bl keeps it, blx switches), noted while code is decoded; used
@@ -292,6 +309,7 @@ private:
   std::vector<std::string> notes;
   std::set<uint64_t> thumbStarts;
   bool hardFloat = false;
+  std::optional<uint64_t> rvGp;
   uint64_t peBase = 0;
   std::vector<uint8_t> peHeaders;
   uint32_t peExceptionRVA = 0;
@@ -323,6 +341,8 @@ private:
   unsigned addImportThunksA64();
   unsigned addImportThunksARM();
   unsigned addEntryStubFunctionsA64();
+  unsigned addImportThunksRV();
+  unsigned addEntryStubFunctionsRV();
   /// Names a thunk at `a` after import `imp` and makes it a
   /// function start.
   void nameThunk(uint64_t a, const std::string &imp);

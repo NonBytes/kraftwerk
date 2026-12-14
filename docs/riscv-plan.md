@@ -1,15 +1,170 @@
 # RISC-V support: plan and handoff
 
-Status (2026-12-09): planned, nothing implemented. Read `docs/HANDOVER.md`
-first (build, rules, NDA), then `docs/design.md`, then
-`docs/aarch64-plan.md` and `docs/x86-armv7-plan.md`: the AArch64 work made
-the core arch-neutral (`ArchInfo`, `ConventionInfo`, `FrontEnd`,
-`SemCore`), and RISC-V plugs into it the same way. The "Decisions to
-settle" section lists what to confirm with the user before V1.
+Status (2026-12-14): V0-V7 done: RV64GC with Zba/Zbb/Zbs/Zbc, Zicond, Zfa,
+Zfh, Zacas/Zabha; ELF and Android; resolution; the obfuscated sample; RV32
+(V6); RVV 1.0 (V7). The open items are listed at the end of Progress. Read `docs/HANDOVER.md` first
+(build, rules, NDA), then `docs/design.md`, then `docs/aarch64-plan.md`
+and `docs/x86-armv7-plan.md`: the AArch64 work made the core arch-neutral
+(`ArchInfo`, `ConventionInfo`, `FrontEnd`, `SemCore`), and RISC-V plugs into
+it the same way.
 
 ## Progress
 
-(empty: fill in per phase, as in the AArch64 plan)
+Decisions: taken as recommended below (1: one LLVM with all targets,
+`~/llvm/23.1.6/install-full` = `X86;AArch64;ARM;RISCV`, Kraftwerk tree
+`build-full`; 2: this order; 3: hand-written TableGen on MC names; 4: `C_*`
+opcodes listed in their base record, same operand layout; 5: exact NaN
+boxing and canonical NaNs, `frm` as state, `fflags` not modelled; 7: ELF
+Linux and Android). The front end is optional (`KRAFTWERK_HAVE_RISCV`, lit
+feature `riscv`); `build` (LLVM without RISCV) builds and its tests skip.
+
+x86, AArch64 and ARM output is unchanged: against a baseline build of
+`origin/main` 4fb056d (`~/github/kraftwerk-base/build-full`), 2349 lifts of
+the test binaries (raw, `-O`, `--resolve -O`) and 493 pseudo-C views are
+byte-identical (rechecked after V6 and V7). The lit suite has the same 19
+failures as the baseline (upstream tests needing tools not configured here,
+pseudo-C expectations the local C printer no longer meets, and older
+Service/ARM tests: all fail on `origin/main` as well); every RISC-V test
+passes.
+
+- **V0**: `BinaryImage::pointerBytes()` replaces the `X86_32 || ARM ? 4 : 8`
+  ternaries; `common::archOfImage`/`imageArch`/`archSupported` are the one
+  table between `BinaryImage::Arch` and `common::Arch` (kraftwerk-lift,
+  LiftPipeline, Session::open).
+- **V1**: `lib/Target/RISCV` (Decoder with RVA23U64 + C features, MachineState
+  x1-x31/f0-f31/frm/mem, SemBuilder, `RISCVSemantics.td` through
+  `kraftwerk-tblgen -gen-rv-semantics`, Lifter). Control flow from the
+  opcode and link register (jal/jalr ra calls, `jalr x0, 0(ra)`/`c.jr ra`
+  return, other links are jumps that write the link).
+- **V2**: `kraftwerk-difftest` RISC-V functions (Unicorn, call bridge, fake
+  kernel for ecall, gp = the image's global pointer) and forms against
+  Unicorn (636 encodings of 217 opcodes, 0 failed) and against
+  `qemu-riscv64 -cpu max` (`--reference=qemu`: 1304 encodings of 437
+  opcodes, 0 failed; Unicorn's QEMU 5 has no NaN boxing, 2008 fmin/fmax
+  and no Zb*/Zicond/Zfa/Zfh, so those run only there). The bridge returns
+  callees to its own stop address: under LP64D a lifted call passes ra as
+  undefined (fixed 2026-12-14; `caller` under `--abi=lp64d` failed before).
+- **V3**: A (LR/SC single-threaded, AMOs, Zacas, Zabha), F/D/Zfh (canonical
+  NaNs, NaN boxing, fmin/fmax 2019, fcvt saturation, frm-dependent
+  conversions exact by a select over the modes), CSRs frm/fflags/fcsr and
+  cycle/time/instret (`mach.opaque`). `Convention::LP64D`/`LP64` (soft float
+  from `EF_RISCV_FLOAT_ABI`), stack promotion with 16-byte alignment, the C
+  view: `tp` as `__kraftwerk_tp`, FP results in fa0 (a0 holding a scratch
+  constant of `li a0, K; fmv.d.x` is not the result; NaN-boxed float
+  results), lp64d/lp64 in the Studio toolbar and the agent tools.
+- **V4**: ELF: RELA (`R_RISCV_RELATIVE`, `R_RISCV_64` incl. GOT slots of
+  imports, `R_RISCV_JUMP_SLOT`), `$x<isa>` mapping symbols, PLT entries
+  named after their imports (`addImportThunksRV`), `_start` for glibc
+  (main in a0, `load_gp`) and Bionic (`_start_main` -> `__libc_init`, main
+  in a2 from the GOT), stripped static and dynamic. The global pointer from
+  `__global_pointer$` or `load_gp` is a constant at every function's entry
+  (`LiftOptions::entryConstants`), so gp-relative globals are named.
+  Listing: MC with ABI names, kinds, references completed from auipc/lui
+  pairs (decoding back up to 16 bytes) and gp-relative operands, call
+  targets of `auipc ra; jalr ra`. Survey of the NDK's riscv64
+  `libc++_shared.so`: 2307 of 2647 functions without gaps; every gap is an
+  RVV instruction or `csrr vlenb` (V7).
+- **V5**: Zb*/Zicond/Zfa semantics (in V1's records, checked by the qemu
+  forms); jump tables: the table matcher looks through jalr's `& ~1`
+  (RISC-V only), `switch.c` resolves like AArch64 (1 table, the default
+  edge stays unresolved as there); `test/Inputs/riscv/obf.c` with `--resolve
+  --mba` passes and the opaque predicate is proven.
+- **V6 (RV32)**: `Arch::RISCV32` (`common` and `BinaryImage`), x registers
+  as 32-bit values zero-extended in the i64 slots (as i386/ARM): writes of
+  32/64-bit values keep the low 32 bits, addresses and jump targets wrap at
+  32 bits (`SemBuilder::addr`), auipc/branch targets wrap; immediates stay
+  sign-extended (PromoteStack's 32-bit stack unwrap relies on `x - 16`, not
+  `x + 0xfffffff0`). Operations whose result depends on the bits above XLEN
+  read `(xop N)` (signed compares, right shifts and shift amounts, high
+  products, division, counts, rotates, bit indices); on RV64 `xop` is `op`,
+  so RV64 IR is unchanged. One decoder per XLEN (`Decoder::get(rv32)`);
+  RV32-only `c.jal`, `zext.h`/`rev8` RV32 forms, `cycleh/timeh/instreth`.
+  Conventions `ILP32D`/`ILP32` (hard float from `EF_RISCV_FLOAT_ABI`); ELF32
+  RELA (`R_RISCV_32`), PLT/GOT with `lw` and 4-byte slots, `_start` and gp.
+  Difftest: Unicorn `UC_MODE_RISCV32` (functions and forms) and
+  `qemu-riscv32`; the call bridge now lets callees return to the real ra
+  (stopping there only at the caller's sp: recursion). Raw firmware images
+  were not needed (ELF only so far).
+- **FP parameters in the C view**: `retypeBoxedFPParams` (LiftPipeline,
+  RISC-V only) types an FP argument register as `float` when the code
+  checks its NaN box (`icmp` against 0xfffffffeffffffff) and as `double`
+  when it is read as a double, then folds the box checks away: `double
+  fp_minmax(double fa0, double fa1, float fa2)`.
+- **Release**: `scripts/build.sh` and `build.ps1` build LLVM with
+  `X86;AArch64;ARM;RISCV`; the release workflow's LLVM cache key is now
+  `llvm-23.1.6-v2` (the next release run rebuilds LLVM once).
+- **V7 (RVV 1.0)**, as built (differs from the plan below where noted):
+  - State: v0-v31 as i128 (VLEN fixed at 128, `kVlen`), `vl`, `vtype`
+    (state indices 64-97; memory moved from 64 to 98). Calls clobber them
+    (caller-saved in the ABI); `csrr vl/vtype/vlenb` (vlenb = 16), vstart
+    reads 0.
+  - vtype is static per instruction: `RVFrontEnd::computeVTypes` runs a
+    forward dataflow over the decoded function (vsetvli/vsetivli with an
+    immediate set it; entry, calls, vsetvl and instructions without a known
+    predecessor make it unknown; paths that disagree make it unknown).
+    `Vector.cpp` lifts with SEW/LMUL as constants and vl dynamic; with
+    vtype unknown the instruction fails with "vtype unknown here". (Plan:
+    vtype as a state value with selects over configurations; compiled code
+    never needs that.) vsetvli computes vl = min(AVL, VLMAX) exactly, keeps
+    vl for `x0, x0` (the same SSA value when VLMAX does not shrink).
+  - Policies: agnostic elements are written with ones (the spec allows it;
+    QEMU does the same with `rvv_ta_all_1s`/`rvv_ma_all_1s`, so the qemu
+    comparison is exact). Keeping the old value instead made every
+    vector register an input of the C signature. vl = 0 changes nothing,
+    tail included. Body elements read their sources through
+    `select(i < vl, x, tail)` peeling (`bodyElem`), so the old register
+    contents (the tail when vl = 0) stay out of the data flow: vectorized
+    loops have only their scalar parameters.
+  - Reserved encodings for the vtype (misaligned groups, masked v0
+    destination, sources overlapping v0.t, sources of different EEW
+    overlapping, widening/narrowing limits, EMUL range, segment register
+    counts, ELEN rule for fractional LMUL) fail as "illegal instruction",
+    with QEMU's checks: the forms test requires agreement in both
+    directions.
+  - 486 opcodes: integer arithmetic incl. widening/narrowing and multiply-
+    add, compares into masks, mask logical ops, vcpop/vfirst/vid, merges and
+    moves (incl. vmv.x.s/vmv.s.x, vfmv), slides and vrgather (dynamic offsets
+    and indices by shifting the whole group), integer reductions incl.
+    widening, vzext/vsext, FP compares, loads and stores: unit-stride
+    (incl. fault-only-first as a plain load), strided, indexed, segment
+    (nf 2-8), mask (vlm/vsm), whole-register; vmv<n>r.
+  - Not modelled: vsetvl (vtype in a register), fixed-point/saturating
+    arithmetic, FP arithmetic and conversions, add-with-carry, vcompress,
+    viota, vmsbf/vmsif/vmsof, vtype's altfmt bit. Loads read every element
+    below VLMAX (fault suppression of inactive elements not modelled, as
+    for x86 masked loads).
+  - Validation: forms against `qemu-riscv64`/`qemu-riscv32 -cpu
+    max,vlen=128,rvv_ta_all_1s=true,rvv_ma_all_1s=true`: each vector
+    encoding runs after a `vsetivli` with a random legal vtype and AVL
+    (part of the lifted code), with a SIGILL handler (on an alternate
+    stack) marking encodings QEMU finds reserved. ~6000 encodings over 8
+    seeds with 0 failures. End to end: 12 clang-vectorized loops
+    (`test/Inputs/riscv/rvv.c`) lifted to LLVM IR with state wrappers and
+    run on the host against the same C compiled for the host, 23 sizes
+    each (`rvv-driver.c`). The NDK's riscv64 `libc++_shared.so`: 2647 of
+    2647 functions without gaps (2307 before V7).
+- Tests: `test/Lift/riscv-{functions,forms,qemu,cond,resolve,obf,elf,ndk,
+  rvv,rvv-qemu}.test`, `test/Lift/riscv32-{functions,forms,qemu,elf}.test`,
+  `test/Service/riscv.test`, `test/Service/riscv32.test`.
+
+Open:
+- FP arithmetic (add..sqrt, fma) with a static rounding mode other than RNE
+  is refused, and the dynamic mode (`frm`) is assumed RNE there. Lifting a
+  directed mode exactly needs the correctly rounded result in that mode:
+  the IR Kraftwerk emits has only round-to-nearest arithmetic (LLVM's
+  constrained intrinsics do not lower other modes portably), the x86 hosts
+  the JIT and difftest run on have no round-to-nearest-away (RMM, and x86's
+  own AVX-512 `{rz-sae}` is refused by the x86 front end for the same
+  reason), and error-free transformations (TwoSum/FMA residuals deciding
+  the direction) go wrong at subnormals and at overflow. Compilers emit
+  `rm = dyn` for C arithmetic, so this matters only for hand-written code
+  or code that changes `frm`. Integer -> float with a directed mode when
+  inexact and 64-bit integer -> half are refused likewise; `fflags` reads
+  0. Conversions and `fround` honour every mode exactly.
+- Millicode prologues (`-msave-restore`, `__riscv_save_N`) are lifted
+  through as jumps that write t0, not recognised as prologue helpers.
+- RVV: the items under "Not modelled" above; VLEN is fixed at 128 (no
+  `--vlen` option yet: code that reads vlenb gets 16).
 
 ## Goal
 
@@ -273,7 +428,7 @@ plan "Progress").
   decryption; `test/Lift/riscv-obf.test` with `--resolve --mba` against the
   difftest.
 
-### V6: RV32
+### V6: RV32 (done; see Progress)
 
 - `Arch::RISCV32` (32-bit values in 64-bit containers, as i386 and ARM),
   `ILP32D`/`ILP32` conventions, ELF32 RELA, PLT with `lw`; the semantics
@@ -282,7 +437,7 @@ plan "Progress").
   main source of RV32 code: loading raw images at a base address may matter
   more than ELF here (ask the user).
 
-### V7: RVV 1.0
+### V7: RVV 1.0 (done; see Progress for what was built differently)
 
 - State: v0-v31 (VLEN bits, decision 6), `vl`, `vtype` (vsew, vlmul, vta,
   vma, vill), `vstart` (0); `vsetvli`/`vsetivli`/`vsetvl` compute `vl`

@@ -1,0 +1,23 @@
+# Android RISC-V (NDK, Bionic): PLT entries named after their imports,
+# _start -> _start_main -> __libc_init with main in a2 (from the GOT), in a
+# stripped dynamic and a stripped static executable.
+# REQUIRES: riscv, ndk-riscv
+# RUN: %ndk-rv-clang -O2 %S/../Inputs/riscv/hello.c -o %t.dyn
+# RUN: llvm-strip %t.dyn
+# RUN: kraftwerk-lift %t.dyn --list-functions | FileCheck %s --check-prefix=DYN
+# DYN-DAG: _start
+# DYN-DAG: main
+# DYN-DAG: __libc_init
+# DYN-DAG: snprintf
+# DYN-DAG: puts
+# RUN: %ndk-rv-clang -O2 -static %S/../Inputs/riscv/hello.c -o %t.static
+# RUN: llvm-strip %t.static
+# RUN: kraftwerk-lift %t.static --list-functions | FileCheck %s --check-prefix=STATIC
+# STATIC-DAG: _start
+# STATIC-DAG: main
+# The C view: imports by name, the string, the global.
+# RUN: kraftwerk-server %t.dyn --tool=lift --tool-args='{"addr":"main","view":"c"}' | FileCheck %s --check-prefix=C
+# C: snprintf(
+# C: "%s-%d"
+# C: puts(
+# C: atoi(

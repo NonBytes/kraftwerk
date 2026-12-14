@@ -480,7 +480,7 @@ std::vector<Tool> makeTools() {
                "callers cannot rely on it (and why).",
                schema({{"addr", prop("string", kAddrDesc)},
                        {"abi", json::Object{{"type", "string"},
-                                            {"enum", json::Array{"win64", "sysv", "aapcs64", "cdecl", "aapcs", "aapcs-vfp", "ebpf"}}}}},
+                                            {"enum", json::Array{"win64", "sysv", "aapcs64", "cdecl", "aapcs", "aapcs-vfp", "ebpf", "lp64d", "lp64", "ilp32d", "ilp32"}}}}},
                       {"addr"}),
                [](ToolContext &ctx, const json::Object &a) {
                  uint64_t addr = argAddr(ctx, a, "addr");
@@ -512,7 +512,7 @@ std::vector<Tool> makeTools() {
                "and lifts use exact call arguments. Can take a while on big "
                "binaries.",
                schema({{"abi", json::Object{{"type", "string"},
-                                            {"enum", json::Array{"win64", "sysv", "aapcs64", "cdecl", "aapcs", "aapcs-vfp", "ebpf"}}}}}),
+                                            {"enum", json::Array{"win64", "sysv", "aapcs64", "cdecl", "aapcs", "aapcs-vfp", "ebpf", "lp64d", "lp64", "ilp32d", "ilp32"}}}}}),
                [](ToolContext &ctx, const json::Object &a) {
                  std::string abi = defaultAbi(ctx, a);
                  auto conv = common::parseConvention(abi.empty() ? "win64" : abi);
@@ -1348,7 +1348,7 @@ std::vector<Tool> makeTools() {
                "out per step. Slow on big functions; needs Lean 4 (elan).",
                schema({{"addr", prop("string", kAddrDesc)},
                        {"abi", json::Object{{"type", "string"},
-                                            {"enum", json::Array{"win64", "sysv", "aapcs64", "cdecl", "aapcs", "aapcs-vfp", "ebpf", "none"}}}},
+                                            {"enum", json::Array{"win64", "sysv", "aapcs64", "cdecl", "aapcs", "aapcs-vfp", "ebpf", "lp64d", "lp64", "ilp32d", "ilp32", "none"}}}},
                        {"resolve", prop("boolean", "resolve control flow (default true)")},
                        {"mba", prop("boolean", "simplify MBA (default true)")},
                        {"devirtualize", prop("boolean", "VM devirtualization")},
@@ -1646,13 +1646,13 @@ std::vector<Tool> makeTools() {
                "IR), mach (Kraftwerk's MLIR dialect), asm (the lifted code "
                "recompiled to x86-64). "
                "Resolution of indirect jumps is on by default; abi defaults "
-               "to the binary's convention (\"none\" disables it; aapcs64 for AArch64).",
+               "to the binary's convention (\"none\" disables it; aapcs64 for AArch64, lp64d for RV64, ilp32d for RV32).",
                schema({{"addr", prop("string", kAddrDesc)},
                        {"view", json::Object{{"type", "string"},
                                              {"enum", json::Array{"llvm_o2", "llvm", "mach", "asm", "c"}},
                                              {"description", "c: pseudo C, as in the user's Pseudo C window (needs an abi; the binary's convention by default)"}}},
                        {"abi", json::Object{{"type", "string"},
-                                            {"enum", json::Array{"win64", "sysv", "aapcs64", "cdecl", "aapcs", "aapcs-vfp", "ebpf", "none"}}}},
+                                            {"enum", json::Array{"win64", "sysv", "aapcs64", "cdecl", "aapcs", "aapcs-vfp", "ebpf", "lp64d", "lp64", "ilp32d", "ilp32", "none"}}}},
                        {"resolve", prop("boolean", "resolve jump tables and computed jumps (default true)")},
                        {"mba", prop("boolean", "simplify mixed boolean-arithmetic expressions")},
                        {"eval_loops", prop("boolean", "run loops whose state is known (anti-tamper checksums over the code, decryption over constant data) and keep only their result (default true; false shows them)")},
@@ -1693,7 +1693,7 @@ std::vector<Tool> makeTools() {
                "lifted), jumps to imports, errors, resolution statistics.",
                schema({{"addr", prop("string", kAddrDesc)},
                        {"abi", json::Object{{"type", "string"},
-                                            {"enum", json::Array{"win64", "sysv", "aapcs64", "cdecl", "aapcs", "aapcs-vfp", "ebpf", "none"}}}},
+                                            {"enum", json::Array{"win64", "sysv", "aapcs64", "cdecl", "aapcs", "aapcs-vfp", "ebpf", "lp64d", "lp64", "ilp32d", "ilp32", "none"}}}},
                        {"resolve", prop("boolean", "default true")}},
                       {"addr"}),
                [](ToolContext &ctx, const json::Object &a) {

@@ -22,6 +22,14 @@ std::optional<Convention> common::parseConvention(llvm::StringRef s) {
     return Convention::AAPCSVFP;
   if (s == "ebpf" || s == "bpf")
     return Convention::EBPF;
+  if (s == "lp64d")
+    return Convention::LP64D;
+  if (s == "lp64")
+    return Convention::LP64;
+  if (s == "ilp32d")
+    return Convention::ILP32D;
+  if (s == "ilp32")
+    return Convention::ILP32;
   return std::nullopt;
 }
 
@@ -35,6 +43,10 @@ llvm::StringRef common::conventionName(Convention c) {
   case Convention::AAPCS: return "aapcs";
   case Convention::AAPCSVFP: return "aapcs-vfp";
   case Convention::EBPF: return "ebpf";
+  case Convention::LP64D: return "lp64d";
+  case Convention::LP64: return "lp64";
+  case Convention::ILP32D: return "ilp32d";
+  case Convention::ILP32: return "ilp32";
   }
   return "none";
 }
@@ -49,6 +61,10 @@ std::optional<Arch> common::conventionArch(Convention c) {
   case Convention::AAPCS:
   case Convention::AAPCSVFP: return Arch::ARM;
   case Convention::EBPF: return Arch::BPF;
+  case Convention::LP64D:
+  case Convention::LP64: return Arch::RISCV64;
+  case Convention::ILP32D:
+  case Convention::ILP32: return Arch::RISCV32;
   }
   return std::nullopt;
 }
@@ -208,6 +224,46 @@ void initBpf(ConventionInfo &info, Convention c) {
   info.redZone = 512;
 }
 
+// RISC-V state indices (Target/RISCV/MachineState.h): x1-x31 at 0-30,
+// f0-f31 at 31-62, frm at 63.
+void initRv(ConventionInfo &info, Convention c) {
+  auto x = [](unsigned n) { return n - 1; };
+  auto f = [](unsigned i) { return 31 + i; };
+  constexpr unsigned kFrm = 63;
+  // sp, gp, tp, the rounding mode (callers may assume it unchanged) and
+  // memory.
+  for (unsigned i : {x(2), x(3), x(4), kFrm, info.arch->memIdx})
+    info.calleeSaved.set(i);
+  if (!isRiscV(c))
+    return;
+  for (unsigned n : {8u, 9u})
+    info.calleeSaved.set(x(n));
+  for (unsigned n = 18; n <= 27; ++n)
+    info.calleeSaved.set(x(n));
+  for (unsigned n = 10; n <= 17; ++n) {
+    info.arguments.set(x(n));
+    info.intArgs.push_back(x(n));
+  }
+  for (unsigned n : {10u, 11u}) {
+    info.returned.set(x(n));
+    info.intRets.push_back(x(n));
+  }
+  if (!isRiscVHardFloat(c))
+    return;
+  for (unsigned i : {8u, 9u})
+    info.calleeSaved.set(f(i));
+  for (unsigned i = 18; i <= 27; ++i)
+    info.calleeSaved.set(f(i));
+  for (unsigned i = 10; i <= 17; ++i) {
+    info.arguments.set(f(i));
+    info.fpArgs.push_back(f(i));
+  }
+  for (unsigned i : {10u, 11u}) {
+    info.returned.set(f(i));
+    info.fpRets.push_back(f(i));
+  }
+}
+
 } // namespace
 
 ConventionInfo common::conventionInfo(Convention c, Arch arch) {
@@ -227,6 +283,8 @@ ConventionInfo common::conventionInfo(Convention c, Arch arch) {
     initArm(info, c);
   else if (arch == Arch::BPF)
     initBpf(info, c);
+  else if (arch == Arch::RISCV64 || arch == Arch::RISCV32)
+    initRv(info, c);
   else
     initA64(info, c);
   return info;

@@ -23,7 +23,7 @@ permissions:
   actions: write   # pruning old compiler caches
 
 env:
-  LLVM_CACHE: llvm-23.1.6-v1
+  LLVM_CACHE: llvm-23.1.6-v2
   Z3_CACHE: z3-4.15.4-v1
 
 jobs:

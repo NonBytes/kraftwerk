@@ -232,8 +232,7 @@ unsigned service::addJNIEntryPoints(BinaryImage &img) {
     const std::vector<uint8_t> &b = sg.bytes;
     // Pointer-sized fields (4 bytes on i386 and ARM).
     const bool arm = img.arch() == BinaryImage::Arch::ARM;
-    const unsigned pb =
-        img.arch() == BinaryImage::Arch::X86_32 || arm ? 4 : 8;
+    const unsigned pb = img.pointerBytes();
     uint64_t start = (sg.addr + pb - 1) & ~uint64_t(pb - 1);
     auto ptrAt = [&](uint64_t a) {
       uint64_t v = 0;

@@ -1769,7 +1769,7 @@ struct PromoteStackPass
     }
     unsigned align = entryAlign;
     int64_t bias = entryBias;
-    if (!align && *conv == Convention::AAPCS64) {
+    if (!align && (*conv == Convention::AAPCS64 || common::isRiscV(*conv))) {
       align = 16;
       bias = 0;
     }

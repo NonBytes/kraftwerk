@@ -886,6 +886,8 @@ Expected<BinaryImage> BinaryImage::loadBuffer(std::unique_ptr<MemoryBuffer> data
   case Triple::thumb: img.archKind = Arch::ARM; break;
   case Triple::bpfel: img.archKind = Arch::BPF; img.bpfBigEndian = false; break;
   case Triple::bpfeb: img.archKind = Arch::BPF; img.bpfBigEndian = true; break;
+  case Triple::riscv64: img.archKind = Arch::RISCV64; break;
+  case Triple::riscv32: img.archKind = Arch::RISCV32; break;
   default: img.archKind = Arch::Unknown; break;
   }
   img.peFormat = isa<COFFObjectFile>(obj);
@@ -895,6 +897,14 @@ Expected<BinaryImage> BinaryImage::loadBuffer(std::unique_ptr<MemoryBuffer> data
   if (img.archKind == Arch::ARM)
     if (auto *elf = dyn_cast<ELFObjectFileBase>(obj))
       img.hardFloat = elf->getPlatformFlags() & ELF::EF_ARM_ABI_FLOAT_HARD;
+  // RISC-V: the float ABI in e_flags (0 soft, 2 single, 4 double); bare
+  // bytes count as LP64D (ILP32D).
+  if (img.archKind == Arch::RISCV64 || img.archKind == Arch::RISCV32) {
+    img.hardFloat = true;
+    if (auto *elf = dyn_cast<ELFObjectFileBase>(obj))
+      img.hardFloat =
+          (elf->getPlatformFlags() & ELF::EF_RISCV_FLOAT_ABI) != 0;
+  }
 
   // eBPF object files are usually relocatable ELFs (ET_REL) whose sections all
   // have sh_addr == 0. Assign non-overlapping page-aligned synthetic virtual
@@ -1048,8 +1058,13 @@ Expected<BinaryImage> BinaryImage::loadBuffer(std::unique_ptr<MemoryBuffer> data
     // ".N" suffix: they mark code/data boundaries, they are not names.
     {
       StringRef n = *name;
-      if (n.size() >= 2 && n[0] == '$' && StringRef("xdat").contains(n[1]) &&
-          (n.size() == 2 || n[2] == '.')) {
+      // RISC-V code mapping symbols may carry the ISA string ($xrv64i2p1...).
+      bool rvIsa = (img.archKind == Arch::RISCV64 ||
+                    img.archKind == Arch::RISCV32) &&
+                   n.starts_with("$x");
+      if (rvIsa || (n.size() >= 2 && n[0] == '$' &&
+                    StringRef("xdat").contains(n[1]) &&
+                    (n.size() == 2 || n[2] == '.'))) {
         if (img.archKind == Arch::ARM)
           img.mapping[*addr] = n[1];
         return;
@@ -1396,21 +1411,26 @@ Expected<BinaryImage> BinaryImage::loadBuffer(std::unique_ptr<MemoryBuffer> data
             img.imports[r.getOffset()] = name->str();
           continue;
         }
+        const bool rv = img.archKind == Arch::RISCV64 ||
+                        img.archKind == Arch::RISCV32;
+        const unsigned pb = pointerBytes(img.archKind);
         bool slot = img.archKind == Arch::AArch64
                         ? type == ELF::R_AARCH64_JUMP_SLOT ||
                               type == ELF::R_AARCH64_GLOB_DAT
-                        : type == ELF::R_X86_64_JUMP_SLOT ||
-                              type == ELF::R_X86_64_GLOB_DAT;
+                    : rv ? type == ELF::R_RISCV_JUMP_SLOT
+                         : type == ELF::R_X86_64_JUMP_SLOT ||
+                               type == ELF::R_X86_64_GLOB_DAT;
         // Relocations the dynamic linker applies to data with the image at
         // its link address (base 0): RELATIVE slots hold their addend,
         // absolute 64-bit slots against a defined symbol S + A. Without
         // them pointer tables in shared objects and PIEs read as zeros.
         bool relative = img.archKind == Arch::AArch64
                             ? type == ELF::R_AARCH64_RELATIVE
-                            : type == ELF::R_X86_64_RELATIVE;
-        bool abs64 = img.archKind == Arch::AArch64
-                         ? type == ELF::R_AARCH64_ABS64
-                         : type == ELF::R_X86_64_64;
+                        : rv ? type == ELF::R_RISCV_RELATIVE
+                             : type == ELF::R_X86_64_RELATIVE;
+        bool abs64 = img.archKind == Arch::AArch64 ? type == ELF::R_AARCH64_ABS64
+                     : rv ? type == (pb == 4 ? ELF::R_RISCV_32 : ELF::R_RISCV_64)
+                          : type == ELF::R_X86_64_64;
         if (relative || abs64) {
           auto addend = ELFRelocationRef(r).getAddend();
           if (!addend) {
@@ -1429,6 +1449,15 @@ Expected<BinaryImage> BinaryImage::loadBuffer(std::unique_ptr<MemoryBuffer> data
                 consumeError(sv.takeError());
               if (!fl)
                 consumeError(fl.takeError());
+              // RISC-V has no GLOB_DAT: GOT slots of imported data and
+              // functions are R_RISCV_64 against the undefined symbol.
+              if (rv) {
+                auto name = sym->getName();
+                if (name && !name->empty())
+                  img.imports[r.getOffset()] = name->str();
+                else if (!name)
+                  consumeError(name.takeError());
+              }
               continue;
             }
             value += *sv;
@@ -1436,7 +1465,7 @@ Expected<BinaryImage> BinaryImage::loadBuffer(std::unique_ptr<MemoryBuffer> data
           uint8_t bytes[8];
           for (unsigned k = 0; k < 8; ++k)
             bytes[k] = uint8_t(value >> (8 * k));
-          img.writeBytes(r.getOffset(), bytes);
+          img.writeBytes(r.getOffset(), ArrayRef<uint8_t>(bytes, pb));
           continue;
         }
         if (!slot)
@@ -1458,7 +1487,7 @@ Expected<BinaryImage> BinaryImage::loadBuffer(std::unique_ptr<MemoryBuffer> data
             uint8_t bytes[8];
             for (unsigned k = 0; k < 8; ++k)
               bytes[k] = uint8_t(*sv >> (8 * k));
-            img.writeBytes(r.getOffset(), bytes);
+            img.writeBytes(r.getOffset(), ArrayRef<uint8_t>(bytes, pb));
             continue;
           }
         }
@@ -1533,6 +1562,8 @@ bool BinaryImage::addFunctionStart(uint64_t a, StringRef name) {
 unsigned BinaryImage::addEntryStubFunctions() {
   if (archKind == Arch::AArch64)
     return addEntryStubFunctionsA64();
+  if (archKind == Arch::RISCV64 || archKind == Arch::RISCV32)
+    return addEntryStubFunctionsRV();
   if (archKind == Arch::X86_32 && entry && isExecutable(entry)) {
     // glibc i386 _start pushes __libc_start_main's arguments: the last
     // push is main, then argc, argv, init, fini (from the top).
@@ -1684,6 +1715,8 @@ unsigned BinaryImage::addImportThunks() {
     return addImportThunksA64();
   if (archKind == Arch::ARM)
     return addImportThunksARM();
+  if (archKind == Arch::RISCV64 || archKind == Arch::RISCV32)
+    return addImportThunksRV();
   if (archKind != Arch::X86_64 && archKind != Arch::X86_32)
     return 0;
   // i386 PIC stubs jump through ebx = the GOT (.got.plt).
@@ -2027,10 +2060,272 @@ unsigned BinaryImage::addEntryStubFunctionsA64() {
   return added;
 }
 
+//===--- RISC-V (decoded by bit patterns: Support does not link MC) -------===//
+
+namespace {
+/// The fields of a 32-bit RISC-V instruction.
+struct RvWord {
+  uint32_t w;
+  unsigned opcode() const { return w & 0x7f; }
+  unsigned rd() const { return (w >> 7) & 31; }
+  unsigned rs1() const { return (w >> 15) & 31; }
+  unsigned funct3() const { return (w >> 12) & 7; }
+  int64_t immI() const { return sext(w >> 20, 12); }
+  int64_t immU() const { return sext(w & 0xfffff000u, 32); }
+  int64_t immJ() const {
+    uint64_t v = ((w >> 31) & 1) << 20 | ((w >> 21) & 0x3ff) << 1 |
+                 ((w >> 20) & 1) << 11 | ((w >> 12) & 0xff) << 12;
+    return sext(v, 21);
+  }
+  bool isAuipc() const { return opcode() == 0x17; }
+  bool isLui() const { return opcode() == 0x37; }
+  bool isAddi() const { return opcode() == 0x13 && funct3() == 0; }
+  bool isLd() const { return opcode() == 0x03 && funct3() == 3; }
+  bool isLw() const { return opcode() == 0x03 && funct3() == 2; }
+  bool isJal() const { return opcode() == 0x6f; }
+  bool isJalr() const { return opcode() == 0x67 && funct3() == 0; }
+};
+/// c.j offset (bits 12..2: [11|4|9:8|10|6|7|3:1|5]).
+int64_t rvCjOffset(uint16_t h) {
+  uint64_t v = ((h >> 12) & 1) << 11 | ((h >> 11) & 1) << 4 |
+               ((h >> 9) & 3) << 8 | ((h >> 8) & 1) << 10 |
+               ((h >> 7) & 1) << 6 | ((h >> 6) & 1) << 7 |
+               ((h >> 3) & 7) << 1 | ((h >> 2) & 1) << 5;
+  return sext(v, 12);
+}
+} // namespace
+
+unsigned BinaryImage::addImportThunksRV() {
+  // PLT entries (lld and bfd): auipc t3, hi; ld t3, lo(t3) (lw on RV32);
+  // jalr t1, t3; nop. The GOT slot is the entry + hi + lo.
+  const unsigned pb = pointerBytes(archKind);
+  const uint64_t mask = pb == 4 ? 0xffffffffull : ~0ull;
+  unsigned added = 0;
+  for (const Segment &sg : segs) {
+    if (!sg.executable)
+      continue;
+    uint64_t start = (sg.addr + 3) & ~3ull;
+    for (uint64_t a = start; a + 16 <= sg.addr + sg.bytes.size(); a += 4) {
+      ArrayRef<uint8_t> b = bytesAt(a);
+      if (b.size() < 16)
+        continue;
+      RvWord w0{word(b)}, w1{word(b.drop_front(4))};
+      if (!w0.isAuipc() || w0.rd() != 28 ||
+          !(pb == 4 ? w1.isLw() : w1.isLd()) || w1.rd() != 28 ||
+          w1.rs1() != 28 || word(b.drop_front(8)) != 0x000e0367)
+        continue;
+      uint64_t slot = (a + uint64_t(w0.immU()) + uint64_t(w1.immI())) & mask;
+      auto it = imports.find(slot);
+      if (it == imports.end()) {
+        ArrayRef<uint8_t> v = bytesAt(slot);
+        if (v.size() >= pb) {
+          uint64_t target = 0;
+          for (unsigned k = 0; k < pb; ++k)
+            target |= uint64_t(v[k]) << (8 * k);
+          if (target && target != a && isExecutable(target))
+            addPltAlias(a, target, slot);
+        }
+        continue;
+      }
+      if (thunks.count(a))
+        continue;
+      nameThunk(a, it->second);
+      ++added;
+    }
+  }
+  return added;
+}
+
+unsigned BinaryImage::addEntryStubFunctionsRV() {
+  if (auto g = symbolAddress("__global_pointer$"))
+    rvGp = *g;
+  if (!entry || !isExecutable(entry))
+    return 0;
+  unsigned added = addFunctionStart(entry, "_start") ? 1 : 0;
+  // Constants in x1-x31 while following _start (and c.j/j, as Bionic's
+  // _start does into _start_main) to the libc entry call: glibc
+  // __libc_start_main(main, argc, argv, init, fini, ...) in a0, Bionic
+  // __libc_init(raw_args, onexit, main, structors) in a2. glibc's _start
+  // first calls load_gp (`lla gp, __global_pointer$; ret`), which gives
+  // gp when the symbol is stripped.
+  // RV32: values wrap at 32 bits, GOT slots are 4 bytes (lw), and the
+  // compressed jal (c.jal, RV64's c.addiw) is a call.
+  const unsigned pb = pointerBytes(archKind);
+  const uint64_t mask = pb == 4 ? 0xffffffffull : ~0ull;
+  std::map<unsigned, uint64_t> known;
+  auto slotValue = [&](uint64_t slot) -> std::optional<uint64_t> {
+    const Segment *s = segmentFor(slot);
+    if (!s || slot + pb > s->addr + s->bytes.size())
+      return std::nullopt;
+    uint64_t x = 0;
+    for (int i = int(pb) - 1; i >= 0; --i)
+      x = x << 8 | s->bytes[slot - s->addr + i];
+    if (x && isExecutable(x))
+      return x;
+    return std::nullopt;
+  };
+  // load_gp: auipc gp, hi; addi gp, gp, lo; ret.
+  auto loadGp = [&](uint64_t t) -> std::optional<uint64_t> {
+    ArrayRef<uint8_t> b = bytesAt(t);
+    if (b.size() < 8)
+      return std::nullopt;
+    RvWord w0{word(b)}, w1{word(b.drop_front(4))};
+    if (w0.isAuipc() && w0.rd() == 3 && w1.isAddi() && w1.rd() == 3 &&
+        w1.rs1() == 3)
+      return (t + uint64_t(w0.immU()) + uint64_t(w1.immI())) & mask;
+    return std::nullopt;
+  };
+  auto set = [&](unsigned r, std::optional<uint64_t> v) {
+    if (!r)
+      return;
+    if (v)
+      known[r] = *v & mask;
+    else
+      known.erase(r);
+  };
+  auto get = [&](unsigned r) -> std::optional<uint64_t> {
+    if (!r)
+      return 0;
+    auto it = known.find(r);
+    if (it == known.end())
+      return std::nullopt;
+    return it->second;
+  };
+  // A call to `t` (if known): main from the libc entry's arguments (true:
+  // done), load_gp, or the caller-saved registers are clobbered.
+  auto onCall = [&](std::optional<uint64_t> t) -> bool {
+    std::string target;
+    if (t) {
+      if (auto it = thunks.find(*t); it != thunks.end())
+        target = it->second;
+      else if (auto s = symbolAt(*t))
+        target = *s;
+    }
+    StringRef tn = StringRef(target).split('@').first;
+    auto arg = [&](unsigned r, StringRef name) {
+      auto v = get(r);
+      if (v && *v && isExecutable(*v) && addFunctionStart(*v, name))
+        ++added;
+    };
+    auto code = [&](unsigned r) {
+      auto v = get(r);
+      return v && *v && isExecutable(*v);
+    };
+    // Stripped static binaries: the first call with code in a0 (glibc)
+    // or, with a0 unknown (Bionic passes the raw arguments' address),
+    // in a2.
+    if (tn == "__libc_init" || (target.empty() && !get(10) && code(12))) {
+      arg(12, "main");
+      return true;
+    }
+    if (tn == "__libc_start_main" || (target.empty() && code(10))) {
+      arg(10, "main");
+      arg(13, "__libc_csu_init");
+      arg(14, "__libc_csu_fini");
+      return true;
+    }
+    if (t && !rvGp)
+      if (auto g = loadGp(*t)) {
+        rvGp = *g;
+        if (target.empty() && addFunctionStart(*t, "load_gp"))
+          ++added;
+      }
+    // Some other call: the caller-saved registers are clobbered.
+    for (unsigned r = 1; r <= 31; ++r)
+      if (r != 2 && r != 3 && r != 4 && r != 8 && r != 9 &&
+          !(r >= 18 && r <= 27))
+        known.erase(r);
+    return false;
+  };
+  uint64_t pc = entry;
+  for (unsigned n = 0; n < 64 && isExecutable(pc); ++n) {
+    ArrayRef<uint8_t> b = bytesAt(pc);
+    if (b.size() < 2)
+      return added;
+    if ((b[0] & 3) != 3) {
+      // Compressed.
+      uint16_t h = uint16_t(b[0] | b[1] << 8);
+      unsigned op = h & 3, f3 = h >> 13, rd = (h >> 7) & 31,
+               rs2 = (h >> 2) & 31;
+      uint64_t next = pc + 2;
+      if (pb == 4 && op == 1 && f3 == 1) { // c.jal
+        if (onCall((pc + uint64_t(rvCjOffset(h))) & mask))
+          return added;
+      } else if (op == 1 && f3 == 2) { // c.li
+        set(rd, uint64_t(sext(((h >> 12) & 1) << 5 | rs2, 6)));
+      } else if (op == 1 && f3 == 0) { // c.addi
+        auto v = get(rd);
+        set(rd, v ? std::optional<uint64_t>(
+                        *v + uint64_t(sext(((h >> 12) & 1) << 5 | rs2, 6)))
+                  : std::nullopt);
+      } else if (op == 1 && f3 == 5) { // c.j: follow
+        next = (pc + uint64_t(rvCjOffset(h))) & mask;
+      } else if (op == 2 && (h >> 12) == 8 && rs2 != 0) { // c.mv
+        set(rd, get(rs2));
+      } else if (op == 2 && (h >> 12) == 8 && rs2 == 0) { // c.jr
+        return added;
+      } else if (op == 2 && (h >> 12) == 9 && rd == 0 && rs2 == 0) {
+        return added; // c.ebreak
+      } else if (op == 2 && (h >> 12) == 9 && rs2 == 0) { // c.jalr
+        for (unsigned r = 1; r <= 31; ++r)
+          if (r != 2 && r != 3 && r != 4 && r != 8 && r != 9 &&
+              !(r >= 18 && r <= 27))
+            known.erase(r);
+      } else if (op == 0 || (op == 1 && (f3 == 4))) {
+        // CIW/CL/CS and the CA/CB arithmetic: rd' in bits 4:2 or 9:7.
+        known.erase(8 + ((h >> 2) & 7));
+        known.erase(8 + ((h >> 7) & 7));
+      } else if (op == 1 && (f3 == 6 || f3 == 7)) {
+        // c.beqz/c.bnez: fall through.
+      } else if (op == 2 && (f3 == 5 || f3 == 6 || f3 == 7)) {
+        // Stores to the stack (c.fsdsp, c.swsp, c.sdsp).
+      } else {
+        known.erase(rd);
+      }
+      pc = next;
+      continue;
+    }
+    RvWord w{word(b)};
+    uint64_t next = pc + 4;
+    if (w.isAuipc()) {
+      set(w.rd(), pc + uint64_t(w.immU()));
+    } else if (w.isLui()) {
+      set(w.rd(), uint64_t(w.immU()));
+    } else if (w.isAddi()) {
+      auto v = get(w.rs1());
+      set(w.rd(), v ? std::optional<uint64_t>(*v + uint64_t(w.immI()))
+                    : std::nullopt);
+    } else if (pb == 4 ? w.isLw() : w.isLd()) {
+      // A GOT slot holding a local address (PIE: main through the GOT).
+      auto v = get(w.rs1());
+      set(w.rd(), v ? slotValue(*v + uint64_t(w.immI())) : std::nullopt);
+    } else if (w.isJal() && w.rd() == 0) {
+      next = (pc + uint64_t(w.immJ())) & mask;
+    } else if (w.isJal() || (w.isJalr() && w.rd() == 1)) {
+      std::optional<uint64_t> t;
+      if (w.isJal())
+        t = pc + uint64_t(w.immJ());
+      else if (auto v = get(w.rs1()))
+        t = (*v + uint64_t(w.immI())) & ~1ull;
+      if (onCall(t ? std::optional<uint64_t>(*t & mask) : std::nullopt))
+        return added;
+    } else if (w.isJalr() || w.w == 0x00100073) {
+      return added; // jumps, returns, ebreak
+    } else if (w.opcode() != 0x23 && w.opcode() != 0x27 &&
+               w.opcode() != 0x63) {
+      // Other writes (not stores or branches): forget the destination.
+      known.erase(w.rd());
+    }
+    pc = next;
+  }
+  return added;
+}
+
 BinaryImage BinaryImage::fromBytes(uint64_t addr, std::vector<uint8_t> bytes,
                                    Arch arch) {
   BinaryImage img;
   img.archKind = arch;
+  img.hardFloat = arch == Arch::RISCV64 || arch == Arch::RISCV32; // LP64D
   Segment seg;
   seg.addr = addr;
   seg.bytes = std::move(bytes);
@@ -2273,7 +2568,7 @@ const std::vector<std::vector<uint64_t>> &kraftwerk::BinaryImage::vtableSlots() 
   VtableCache &c = *vtables;
   std::call_once(c.once, [&] {
     const unsigned pb =
-        archKind == Arch::X86_32 || archKind == Arch::ARM ? 4 : 8;
+        pointerBytes(archKind);
     auto ptrAt = [&](uint64_t a) -> std::optional<uint64_t> {
       ArrayRef<uint8_t> b = bytesAt(a);
       if (b.size() < pb)

@@ -1,0 +1,9 @@
+# RVV 1.0 forms against qemu-riscv64 (-cpu max,vlen=128, agnostic elements
+# set to ones): every vector opcode with a semantic, each after a vsetivli
+# with a random vtype and AVL. Encodings QEMU finds reserved for the vtype
+# (SIGILL) must be refused by the lifter as illegal, and only those.
+# REQUIRES: riscv, qemu-riscv64
+# RUN: kraftwerk-difftest --forms --arch=riscv64 --reference=qemu \
+# RUN:   --filter='V.*' --variants=3 --trials=8 | FileCheck %s
+# CHECK-NOT: FAIL
+# CHECK: encodings of {{[0-9]+}} opcodes against qemu-riscv64, 0 failed

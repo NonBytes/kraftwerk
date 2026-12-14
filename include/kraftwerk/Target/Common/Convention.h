@@ -48,14 +48,36 @@ enum class Convention {
   /// Linux eBPF ABI: arguments in r1-r5, result in r0, r6-r9 and frame pointer
   /// r10 preserved, 512-byte private stack below r10.
   EBPF,
+  /// RISC-V LP64D (Linux/Android RV64GC): arguments in a0-a7 and fa0-fa7,
+  /// results in a0/a1 and fa0/fa1, s0-s11 and fs0-fs11 preserved, the
+  /// return address in ra, sp 16-byte aligned, no red zone. LP64 is the
+  /// soft-float variant (floats in integer registers, no f registers kept).
+  LP64D,
+  LP64,
+  /// RISC-V ILP32D / ILP32 (RV32GC): the same registers at 32 bits (a
+  /// 64-bit integer takes a register pair; doubles in f registers with D).
+  ILP32D,
+  ILP32,
 };
+
+/// Any RISC-V convention.
+inline bool isRiscV(Convention c) {
+  return c == Convention::LP64D || c == Convention::LP64 ||
+         c == Convention::ILP32D || c == Convention::ILP32;
+}
+
+/// A RISC-V convention with FP arguments in f registers.
+inline bool isRiscVHardFloat(Convention c) {
+  return c == Convention::LP64D || c == Convention::ILP32D;
+}
 
 /// Either 32-bit Arm convention.
 inline bool isArm32(Convention c) {
   return c == Convention::AAPCS || c == Convention::AAPCSVFP;
 }
 
-/// "none", "sysv", "win64", "aapcs64", "cdecl", "aapcs", "aapcs-vfp".
+/// "none", "sysv", "win64", "aapcs64", "cdecl", "aapcs", "aapcs-vfp",
+/// "ebpf", "lp64d", "lp64".
 std::optional<Convention> parseConvention(llvm::StringRef s);
 llvm::StringRef conventionName(Convention c);
 

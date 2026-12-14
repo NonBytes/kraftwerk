@@ -23,6 +23,7 @@ struct A64Options {
   bool verbose = false;
   bool resolve = false; // lift with control-flow resolution
   bool mba = false;     // with resolution: MBA/opaque-predicate provers
+  std::string reference = "unicorn"; // RISC-V forms: unicorn or qemu
 };
 
 /// --func=... on an AArch64 binary; returns the process exit code.
@@ -39,6 +40,12 @@ int runArmFunctions(mlir::MLIRContext &ctx, const BinaryImage &image,
 /// ARMv7 forms: random A32 and/or T32 encodings, one instruction each.
 int runArmForms(mlir::MLIRContext &ctx, const A64Options &o, bool thumbOnly,
                 bool armOnly);
+
+/// RISC-V functions and forms (RvDifftest.cpp; with an LLVM that has the
+/// RISCV target).
+int runRvFunctions(mlir::MLIRContext &ctx, const BinaryImage &image,
+                   llvm::ArrayRef<std::string> funcs, const A64Options &o);
+int runRvForms(mlir::MLIRContext &ctx, const A64Options &o, bool rv32);
 
 } // namespace kraftwerk
 

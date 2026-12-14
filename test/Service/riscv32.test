@@ -1,0 +1,26 @@
+# RV32 in the service: ILP32D as the image's convention, 32-bit C types,
+# signed shifts and compares, 64-bit results in a0:a1 (the carry from sltu,
+# the high product from mulhu), double and float parameters, listing with
+# 32-bit loads and stores.
+# REQUIRES: riscv, riscv-cross
+# RUN: rm -f %t.kraftwerk.db
+# RUN: %clang-rv32 -march=rv32gc %S/../Inputs/riscv/rv32.c -o %t
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"shifts","view":"c"}' | FileCheck %s --check-prefix=SH
+# SH: C signature: i32 shifts(a0, a1, a2)
+# SH: uint32_t shifts(uint32_t a0, uint32_t a1, uint32_t a2) {
+# SH: (int32_t)a0 >> 7
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"add64","view":"c"}' | FileCheck %s --check-prefix=ADD
+# ADD: C signature: i64 add64(a0, a1, a2, a3)
+# ADD: uint64_t add64(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"mul64","view":"c"}' | FileCheck %s --check-prefix=MUL
+# MUL: C signature: i64 mul64(a0, a1, a2, a3)
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"add3","view":"c"}' | FileCheck %s --check-prefix=ADD3
+# ADD3: C signature: i32 add3(a0, a1, a2)
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"fp_mix","view":"c"}' | FileCheck %s --check-prefix=FPD
+# FPD: double fp_mix(double fa0, double fa1) {
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"fp_single","view":"c"}' | FileCheck %s --check-prefix=FPS
+# FPS: float fp_single(float fa0, float fa1) {
+# RUN: kraftwerk-server %t --tool=disassemble --tool-args='{"addr":"caller","count":8}' | FileCheck %s --check-prefix=DIS
+# DIS: addi sp, sp, -16
+# DIS: sw ra, 12(sp)
+# DIS: jal 0x{{[0-9a-f]+}} ; callee_mix

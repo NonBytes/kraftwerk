@@ -12,6 +12,9 @@ target_link_libraries(kraftwerk-lift PRIVATE
   MLIRTargetLLVMIRExport
   MLIRTransforms
   )
+if(KRAFTWERK_HAVE_RISCV)
+  target_link_libraries(kraftwerk-lift PRIVATE KraftwerkRISCV)
+endif()
 if(KRAFTWERK_HAVE_SIMBA)
   target_link_libraries(kraftwerk-lift PRIVATE KraftwerkMBA)
 endif()

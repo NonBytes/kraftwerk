@@ -1,0 +1,23 @@
+# RISC-V ELF: entry stubs, the global pointer and PLT thunks.
+# glibc-style _start (stripped static binary): load_gp gives gp, main is
+# __libc_start_main's first argument. With gp relaxation a global is reached
+# as gp + offset; the lift takes gp as the image's value, so the global is a
+# constant address (and the difftest runs with that gp).
+# REQUIRES: riscv, riscv-cross
+# RUN: clang --target=riscv64-linux-gnu -march=rv64gc -nostdlib -static -fuse-ld=lld -Wl,--relax-gp %S/../Inputs/riscv/glibc-start.s -o %t.glibc
+# RUN: llvm-strip %t.glibc -o %t.stripped
+# RUN: kraftwerk-lift %t.stripped --list-functions | FileCheck %s --check-prefix=GLIBC
+# GLIBC-DAG: _start
+# GLIBC-DAG: load_gp
+# GLIBC-DAG: main
+# RUN: kraftwerk-lift %t.glibc --func=main_impl --abi=lp64d -O | FileCheck %s --check-prefix=GP
+# GP: %[[A:.*]] = arith.constant 74276 : i64
+# GP: mach.load %{{.*}}[%[[A]]] : i32
+# RUN: kraftwerk-difftest %t.glibc --trials=20 --func=main_impl | FileCheck %s --check-prefix=PASS
+# RUN: kraftwerk-difftest %t.stripped --trials=20 --func=main | FileCheck %s --check-prefix=PASS
+# PASS: PASS
+
+# Without relaxation `call` is auipc ra + jalr ra: _start still finds main.
+# RUN: clang --target=riscv64-linux-gnu -march=rv64gc -nostdlib -static -fuse-ld=lld -Wl,--no-relax %S/../Inputs/riscv/glibc-start.s -o %t.norelax
+# RUN: llvm-strip %t.norelax
+# RUN: kraftwerk-lift %t.norelax --list-functions | FileCheck %s --check-prefix=GLIBC

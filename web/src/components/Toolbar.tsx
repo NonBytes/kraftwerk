@@ -8,11 +8,16 @@ import { THEMES, applyTheme, cancelLift, goBack, goForward, liftCurrent, setLift
 export function Toolbar() {
   const session = useStore((s) => s.session);
   const o = useStore((s) => s.liftOptions);
-  // AArch64 binaries come with aapcs64 (x0), eBPF with ebpf (r0).
+  // AArch64 binaries come with aapcs64 (x0), eBPF with ebpf (r0), RISC-V
+  // with lp64d or lp64 (RV64) and ilp32d or ilp32 (RV32) (a0).
   const a64 = session?.abi === 'aapcs64';
   const ebpf = session?.abi === 'ebpf';
+  const rv64 = session?.abi === 'lp64d' || session?.abi === 'lp64';
+  const rv32 = session?.abi === 'ilp32d' || session?.abi === 'ilp32';
+  const rv = rv64 || rv32;
   const curAbi = o.abi || session?.abi;
-  const retReg = curAbi === 'aapcs64' ? 'x0' : curAbi === 'ebpf' ? 'r0' : 'rax';
+  const retReg = curAbi === 'aapcs64' ? 'x0' : curAbi === 'ebpf' ? 'r0'
+    : curAbi === 'lp64d' || curAbi === 'lp64' || curAbi === 'ilp32d' || curAbi === 'ilp32' ? 'a0' : 'rax';
   const theme = useStore((s) => s.theme);
   const version = useStore((s) => s.version);
   const lift = useStore((s) => s.lift);
@@ -98,10 +103,14 @@ export function Toolbar() {
         ABI
         <select value={o.abi} onChange={(e) => setLiftOptions({ abi: e.target.value })}>
           <option value="">none</option>
-          {!a64 && !ebpf && <option value="win64">win64</option>}
-          {!a64 && !ebpf && <option value="sysv">sysv</option>}
+          {!a64 && !ebpf && !rv && <option value="win64">win64</option>}
+          {!a64 && !ebpf && !rv && <option value="sysv">sysv</option>}
           {(a64 || !session) && <option value="aapcs64">aapcs64</option>}
           {(ebpf || !session) && <option value="ebpf">ebpf</option>}
+          {(rv64 || !session) && <option value="lp64d">lp64d</option>}
+          {(rv64 || !session) && <option value="lp64">lp64</option>}
+          {(rv32 || !session) && <option value="ilp32d">ilp32d</option>}
+          {(rv32 || !session) && <option value="ilp32">ilp32</option>}
         </select>
       </label>
       <label title={`Signature of the LLVM views: the full machine state, or a C function taking the convention's argument registers and returning ${retReg} (void if no return path sets ${retReg}). Needs an ABI.`}>

@@ -13,6 +13,9 @@
 #include "kraftwerk/Target/AArch64/Decoder.h"
 #include "kraftwerk/Target/AArch64/Lifter.h"
 #include "kraftwerk/Target/AArch64/SemBuilder.h"
+#ifdef KRAFTWERK_HAVE_RISCV
+#include "kraftwerk/Target/RISCV/Lifter.h"
+#endif
 #include "kraftwerk/Target/X86/Lifter.h"
 #include "kraftwerk/Target/X86/Passes.h"
 #include "kraftwerk/Target/X86/Resolve.h"
@@ -63,7 +66,7 @@ static cl::opt<std::string> hexCode(
     "hex", cl::desc("lift raw code given as hex bytes instead of a binary"));
 static cl::opt<std::string> archName(
     "arch", cl::desc("architecture of --hex code and --list-semantics: "
-                     "x86-64 (default), x86-32, aarch64, arm, or bpf"),
+                     "x86-64 (default), x86-32, aarch64, arm, bpf or riscv64"),
     cl::init("x86-64"));
 static cl::opt<bool> listMCOpcodes(
     "list-mc-opcodes",
@@ -550,6 +553,26 @@ int main(int argc, char **argv) {
     errs() << "unknown --arch '" << archName << "'\n";
     return 1;
   }
+  if (!kraftwerk::common::archSupported(*arch)) {
+    errs() << "this build has no front end for --arch '" << archName << "'\n";
+    return 1;
+  }
+#ifdef KRAFTWERK_HAVE_RISCV
+  const bool rvArch = *arch == kraftwerk::common::Arch::RISCV64 ||
+                      *arch == kraftwerk::common::Arch::RISCV32;
+  if (rvArch && listMCOpcodes) {
+    for (const std::string &n : kraftwerk::rv::mcOpcodeNames())
+      outs() << n << "\n";
+    return 0;
+  }
+  if (rvArch && listSemantics) {
+    for (const char *const *m = kraftwerk::rv::supportedOpcodes(); *m; ++m)
+      outs() << *m << "\n";
+    for (const std::string &m : kraftwerk::rv::unknownSemanticOpcodes())
+      errs() << "unknown MC opcode in the semantics: " << m << "\n";
+    return 0;
+  }
+#endif
   if (listMCOpcodes) {
     kraftwerk::a64::Decoder &dec = kraftwerk::a64::Decoder::get();
     for (unsigned o = 0; o < dec.numOpcodes(); ++o)
@@ -594,15 +617,7 @@ int main(int argc, char **argv) {
     }
     for (size_t i = 0; i < digits.size(); i += 2)
       bytes.push_back(hexFromNibbles(digits[i], digits[i + 1]));
-    auto imgArch = *arch == kraftwerk::common::Arch::AArch64
-                       ? kraftwerk::BinaryImage::Arch::AArch64
-                   : *arch == kraftwerk::common::Arch::X86_32
-                       ? kraftwerk::BinaryImage::Arch::X86_32
-                   : *arch == kraftwerk::common::Arch::ARM
-                       ? kraftwerk::BinaryImage::Arch::ARM
-                   : *arch == kraftwerk::common::Arch::BPF
-                       ? kraftwerk::BinaryImage::Arch::BPF
-                       : kraftwerk::BinaryImage::Arch::X86_64;
+    auto imgArch = kraftwerk::common::imageArch(*arch);
     image = kraftwerk::BinaryImage::fromBytes(hexBase, std::move(bytes), imgArch);
     if (funcs.empty())
       funcs.push_back("0x" + utohexstr(hexBase, true));
@@ -656,14 +671,17 @@ int main(int argc, char **argv) {
     }
   }
   bool isA64 = image->arch() == kraftwerk::BinaryImage::Arch::AArch64;
-  if (!isA64 && image->arch() != kraftwerk::BinaryImage::Arch::X86_64 &&
-      image->arch() != kraftwerk::BinaryImage::Arch::X86_32 &&
-      image->arch() != kraftwerk::BinaryImage::Arch::ARM &&
-      image->arch() != kraftwerk::BinaryImage::Arch::BPF) {
+  auto imageArchOpt = kraftwerk::common::archOfImage(image->arch());
+  if (!imageArchOpt || !kraftwerk::common::archSupported(*imageArchOpt)) {
     errs() << inputFile << ": unsupported architecture\n";
     return 1;
   }
-  if ((isA64 || image->arch() == kraftwerk::BinaryImage::Arch::BPF) && emulateLoader) {
+  const kraftwerk::common::Arch imageArch = *imageArchOpt;
+  if ((imageArch == kraftwerk::common::Arch::AArch64 ||
+       imageArch == kraftwerk::common::Arch::BPF ||
+       imageArch == kraftwerk::common::Arch::RISCV64 ||
+       imageArch == kraftwerk::common::Arch::RISCV32) &&
+      emulateLoader) {
     errs() << "--emulate-loader is for PE (x86-64) only\n";
     return 1;
   }
@@ -673,15 +691,6 @@ int main(int argc, char **argv) {
     if (!c)
       return std::nullopt;
     auto ca = kraftwerk::common::conventionArch(*c);
-    auto imageArch =
-        isA64 ? kraftwerk::common::Arch::AArch64
-        : image->arch() == kraftwerk::BinaryImage::Arch::X86_32
-            ? kraftwerk::common::Arch::X86_32
-        : image->arch() == kraftwerk::BinaryImage::Arch::ARM
-            ? kraftwerk::common::Arch::ARM
-        : image->arch() == kraftwerk::BinaryImage::Arch::BPF
-            ? kraftwerk::common::Arch::BPF
-            : kraftwerk::common::Arch::X86_64;
     if (ca && *ca != imageArch)
       return std::nullopt;
     return c;

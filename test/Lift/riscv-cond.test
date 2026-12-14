@@ -1,0 +1,46 @@
+# RISC-V conditions (the AArch64 cond.c compiled for rv64gc): every
+# comparison at 32 and 64 bits as a branch and as a select (slt/sltu,
+# branchless forms), overflow checks and 128-bit compares on
+# boundary inputs; then the canonical forms: one arith.cmpi each (32-bit
+# values arrive sign-extended under LP64D, so they compare at 64 bits).
+# REQUIRES: riscv, riscv-cross
+# RUN: %clang-rv64 %S/../Inputs/aarch64/cond.c -o %t
+# RUN: kraftwerk-difftest %t --trials=100 \
+# RUN:   --func=br_slt64:edge,edge --func=sel_slt64:edge,edge --func=br_sle64:edge,edge --func=sel_sle64:edge,edge \
+# RUN:   --func=br_sgt64:edge,edge --func=sel_sgt64:edge,edge --func=br_sge64:edge,edge --func=sel_sge64:edge,edge \
+# RUN:   --func=br_ult64:edge,edge --func=sel_ult64:edge,edge --func=br_ule64:edge,edge --func=sel_ule64:edge,edge \
+# RUN:   --func=br_ugt64:edge,edge --func=sel_ugt64:edge,edge --func=br_uge64:edge,edge --func=sel_uge64:edge,edge \
+# RUN:   --func=br_eq64:edge,edge --func=sel_eq64:edge,edge --func=br_ne64:edge,edge --func=sel_ne64:edge,edge \
+# RUN:   --func=br_slt32:edge,edge --func=sel_slt32:edge,edge --func=br_sle32:edge,edge --func=sel_sle32:edge,edge \
+# RUN:   --func=br_sgt32:edge,edge --func=sel_sgt32:edge,edge --func=br_sge32:edge,edge --func=sel_sge32:edge,edge \
+# RUN:   --func=br_ult32:edge,edge --func=sel_ult32:edge,edge --func=br_ule32:edge,edge --func=sel_ule32:edge,edge \
+# RUN:   --func=br_ugt32:edge,edge --func=sel_ugt32:edge,edge --func=br_uge32:edge,edge --func=sel_uge32:edge,edge \
+# RUN:   --func=add_ovf:edge,edge --func=sub_ovf32:edge,edge --func=uadd_carry:edge,edge --func=cmn_neg:edge \
+# RUN:   --func=lt128:edge,edge,edge,edge --func=slt128:edge,edge,edge,edge \
+# RUN:   | FileCheck %s
+# RUN: kraftwerk-difftest %t --trials=100 --abi=lp64d \
+# RUN:   --func=br_slt64:edge,edge --func=sel_slt64:edge,edge --func=br_sle64:edge,edge --func=sel_sle64:edge,edge \
+# RUN:   --func=br_sgt64:edge,edge --func=sel_sgt64:edge,edge --func=br_sge64:edge,edge --func=sel_sge64:edge,edge \
+# RUN:   --func=br_ult64:edge,edge --func=sel_ult64:edge,edge --func=br_ule64:edge,edge --func=sel_ule64:edge,edge \
+# RUN:   --func=br_ugt64:edge,edge --func=sel_ugt64:edge,edge --func=br_uge64:edge,edge --func=sel_uge64:edge,edge \
+# RUN:   --func=br_eq64:edge,edge --func=sel_eq64:edge,edge --func=br_ne64:edge,edge --func=sel_ne64:edge,edge \
+# RUN:   --func=br_slt32:edge,edge --func=sel_slt32:edge,edge --func=br_sle32:edge,edge --func=sel_sle32:edge,edge \
+# RUN:   --func=br_sgt32:edge,edge --func=sel_sgt32:edge,edge --func=br_sge32:edge,edge --func=sel_sge32:edge,edge \
+# RUN:   --func=br_ult32:edge,edge --func=sel_ult32:edge,edge --func=br_ule32:edge,edge --func=sel_ule32:edge,edge \
+# RUN:   --func=br_ugt32:edge,edge --func=sel_ugt32:edge,edge --func=br_uge32:edge,edge --func=sel_uge32:edge,edge \
+# RUN:   --func=add_ovf:edge,edge --func=sub_ovf32:edge,edge --func=uadd_carry:edge,edge --func=cmn_neg:edge \
+# RUN:   --func=lt128:edge,edge,edge,edge --func=slt128:edge,edge,edge,edge \
+# RUN:   | FileCheck %s
+# CHECK-NOT: FAIL
+# CHECK-COUNT-42: PASS
+
+# RUN: kraftwerk-lift %t --abi=lp64d --func=br_uge64 --func=sel_sle32 \
+# RUN:   --func=br_ugt32 --func=sel_ne64 -O | FileCheck %s --check-prefix=CANON
+# CANON-LABEL: @br_uge64
+# CANON: arith.cmpi {{uge|ult}}
+# CANON-LABEL: @sel_sle32
+# CANON: arith.cmpi {{sle|sgt|slt}}
+# CANON-LABEL: @br_ugt32
+# CANON: arith.cmpi {{ugt|ule|ult|uge}}
+# CANON-LABEL: @sel_ne64
+# CANON: arith.cmpi {{ne|eq}}

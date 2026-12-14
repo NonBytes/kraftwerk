@@ -34,6 +34,11 @@ struct LiftOptions {
   /// architecture's C state struct, calls the lifted function and stores it
   /// back (x86: kraftwerk_x86_state).
   bool emitStateWrapper = false;
+  /// State values that are constants at function entry (state index ->
+  /// value): the entry block passes them instead of the function's
+  /// arguments. RISC-V uses it for gp, which relaxed code reads as a base
+  /// and which no function changes (BinaryImage::riscvGlobalPointer).
+  std::map<unsigned, uint64_t> entryConstants;
   /// If set, instructions without semantics (or that fail to lift) are
   /// reported here and skipped instead of failing the lift. The resulting
   /// function is not meaningful; this is for coverage surveys.

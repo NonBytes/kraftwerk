@@ -25,6 +25,7 @@ add_mlir_library(KraftwerkX86
   KraftwerkAArch64
   KraftwerkBPF
   ${KRAFTWERK_ARM_LIB}
+  ${KRAFTWERK_RISCV_LIB}
   KraftwerkSupport
   MLIRArithDialect
   MLIRControlFlowDialect

@@ -1,0 +1,14 @@
+# RISC-V control-flow resolution: relative jump tables as clang emits them
+# (auipc/addi base, slli + add + lw, add base, jr: the jalr target is masked
+# with ~1) and the resolved lifts against Unicorn.
+# REQUIRES: riscv, riscv-cross
+# RUN: %clang-rv64 -ffreestanding %S/../Inputs/aarch64/switch.c -o %t.sw
+# RUN: kraftwerk-lift %t.sw --func=big --resolve --resolve-stats --abi=lp64d 2>&1 >/dev/null | FileCheck %s --check-prefix=STATS
+# STATS: big: {{[0-9]+}} iterations, 1 jump tables
+# RUN: kraftwerk-difftest %t.sw --resolve --trials=100 --func=big:small,any \
+# RUN:   --func=dense:small,any --func=interp:ptr,any --func=dispatch | FileCheck %s
+# RUN: kraftwerk-difftest %t.sw --resolve --abi=lp64d --trials=100 --func=big:small,any \
+# RUN:   --func=dense:small,any --func=interp:ptr,any --func=dispatch | FileCheck %s
+# CHECK-NOT: FAIL
+# CHECK-NOT: incomplete
+# CHECK-COUNT-4: PASS

@@ -83,7 +83,7 @@ if (-not (Test-Path "$Llvm\lib\cmake\mlir\MLIRConfig.cmake")) {
   $Src = "$Root\deps\llvm-project"
   if (-not (Test-Path $Src)) { Run git clone --depth 1 --branch $LlvmTag https://github.com/llvm/llvm-project.git $Src }
   Run cmake -G Ninja -S "$Src\llvm" -B "$Root\deps\llvm-build" -DCMAKE_BUILD_TYPE=Release @Compilers `
-    "-DCMAKE_INSTALL_PREFIX=$(Fwd $Llvm)" -DLLVM_ENABLE_PROJECTS=mlir "-DLLVM_TARGETS_TO_BUILD=X86;AArch64;ARM" `
+    "-DCMAKE_INSTALL_PREFIX=$(Fwd $Llvm)" -DLLVM_ENABLE_PROJECTS=mlir "-DLLVM_TARGETS_TO_BUILD=X86;AArch64;ARM;RISCV" `
     -DLLVM_ENABLE_ASSERTIONS=ON -DLLVM_ENABLE_RTTI=ON `
     -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_LIBXML2=OFF `
     -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_DOCS=OFF `

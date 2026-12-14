@@ -167,7 +167,7 @@ std::vector<uint64_t> service::ehFrameStarts(const BinaryImage &image) {
 std::vector<std::pair<uint64_t, uint64_t>> service::ehFrameRanges(const BinaryImage &image) {
   std::vector<std::pair<uint64_t, uint64_t>> out;
   const unsigned ptrSize =
-      image.arch() == BinaryImage::Arch::X86_32 || image.arch() == BinaryImage::Arch::ARM ? 4 : 8;
+      image.pointerBytes();
   for (const BinaryImage::Segment &seg : image.segments()) {
     if (seg.name != ".eh_frame" && seg.name != "__eh_frame")
       continue;
@@ -323,7 +323,7 @@ public:
   Walker(const BinaryImage &img, const Disassembler &dis, unsigned maxInsns)
       : img(img), dis(dis), maxInsns(maxInsns),
         a64(img.arch() == BinaryImage::Arch::AArch64),
-        ptrSize(img.arch() == BinaryImage::Arch::X86_32 || img.arch() == BinaryImage::Arch::ARM ? 4 : 8) {}
+        ptrSize(img.pointerBytes()) {}
 
   /// Whether a call to `t` never returns (known noreturn function, or an
   /// import / thunk / symbol with such a name).
@@ -1358,7 +1358,7 @@ service::discoverFunctions(const BinaryImage &img, const Disassembler &dis,
           codeRefs.insert(w.leaRefs.begin(), w.leaRefs.end());
         }
       }
-      const unsigned ps = img.arch() == BinaryImage::Arch::X86_32 || img.arch() == BinaryImage::Arch::ARM ? 4 : 8;
+      const unsigned ps = img.pointerBytes();
       for (const BinaryImage::Segment &seg : img.segments()) {
         if (seg.executable || seg.bytes.size() < ps)
           continue;

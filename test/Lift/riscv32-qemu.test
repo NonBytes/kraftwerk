@@ -1,0 +1,7 @@
+# RV32 forms against qemu-riscv32 (-cpu max), including the extensions
+# Unicorn's QEMU 5 does not have.
+# REQUIRES: riscv, qemu-riscv32
+# RUN: kraftwerk-difftest --forms --arch=riscv32 --reference=qemu \
+# RUN:   --variants=2 --trials=10 | FileCheck %s
+# CHECK-NOT: FAIL
+# CHECK: encodings of {{[0-9]+}} opcodes against qemu-riscv32, 0 failed

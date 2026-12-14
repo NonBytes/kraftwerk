@@ -6,13 +6,13 @@
 
 <p align="center">
   An MLIR-based lifter and deobfuscator for obfuscated code.<br>
-  x86-64 · i386 · AArch64 · ARMv7 · eBPF · .NET (CIL) · Android DEX · Java (JVM) · JavaScript · WebAssembly<br>
+  x86-64 · i386 · AArch64 · ARMv7 · RISC-V · eBPF · .NET (CIL) · Android DEX · Java (JVM) · JavaScript · WebAssembly<br>
   ELF · PE · COFF .lib · Mach-O (macOS, iOS) · eBPF ELF · .NET / Single-File · APK / DEX · JAR / .class · JS / HTML · Wasm · ML Models
 </p>
 
 ---
 
-Kraftwerk lifts machine code (x86-64, i386, AArch64, ARMv7, eBPF), .NET CIL,
+Kraftwerk lifts machine code (x86-64, i386, AArch64, ARMv7, RISC-V, eBPF), .NET CIL,
 Dalvik and JVM bytecode, JavaScript and WebAssembly into MLIR, simplifies it
 there, and gives you LLVM IR, pseudo C, pseudo C#, Java or deobfuscated
 JavaScript back. It also performs static safety analysis on ML model files. It
@@ -364,6 +364,7 @@ kraftwerk-lift app --func=0x401130 -O                    # the mach dialect, cle
 kraftwerk-lift app --func=main --resolve --abi=sysv --emit=llvm
 kraftwerk-lift app --func=main --resolve --mba --abi=win64 --emit=llvm
 kraftwerk-lift ebpf.o --func=xdp_counter --abi=ebpf --emit=llvm
+kraftwerk-lift libfoo.so --func=foo --abi=lp64d -O       # RISC-V (RV64, RV32: ilp32d; RVV 1.0)
 kraftwerk-lift --hex "48 8d 04 37 c3" --abi=sysv         # raw bytes
 kraftwerk-lift app --survey --resolve                    # what does not lift yet
 kraftwerk-dex --emit=smali|jir|jni|llvm app.apk          # other DEX views

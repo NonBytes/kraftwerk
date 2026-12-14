@@ -1,0 +1,9 @@
+# RISC-V forms against qemu-riscv64 (-cpu max): every opcode with a
+# semantic, including the extensions Unicorn's QEMU 5 does not have (Zba,
+# Zbb, Zbs, Zbc, Zicond, Zfa, Zfh, Zacas, Zabha) and the 2019 fmin/fmax and
+# NaN-boxing rules it predates.
+# REQUIRES: riscv, qemu-riscv64
+# RUN: kraftwerk-difftest --forms --arch=riscv64 --reference=qemu \
+# RUN:   --variants=2 --trials=10 | FileCheck %s
+# CHECK-NOT: FAIL
+# CHECK: encodings of {{[0-9]+}} opcodes against qemu-riscv64, 0 failed

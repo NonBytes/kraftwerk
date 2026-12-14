@@ -28,6 +28,9 @@
 #ifdef KRAFTWERK_HAVE_ARM
 #include "kraftwerk/Target/ARM/Lifter.h"
 #endif
+#ifdef KRAFTWERK_HAVE_RISCV
+#include "kraftwerk/Target/RISCV/Lifter.h"
+#endif
 #include "kraftwerk/Conversion/Passes.h"
 
 #include "kraftwerk/Dialect/Mach/MachOps.h"
@@ -1755,6 +1758,15 @@ public:
     // 2), with sxtb/sxth for signed entries). Each table entry goes through
     // the same chain, evaluated exactly.
     int64_t base = 0;
+    // RISC-V jalr clears bit 0 of its target: look through `& ~1` and
+    // clear it in every entry.
+    uint64_t clearLow = 0;
+    if (BinaryImage::isRiscv(image.arch()))
+      if (auto an = target.getDefiningOp<arith::AndIOp>())
+        if (auto k = constOf(an.getRhs()); k && *k == -2) {
+          target = an.getLhs();
+          clearLow = 1;
+        }
     Value entry = target;
     if (auto add = target.getDefiningOp<arith::AddIOp>()) {
       if (auto k = uniqueConstant(add.getRhs())) {
@@ -1836,7 +1848,7 @@ public:
       auto off = through(APInt(ew, e));
       if (!off)
         return std::nullopt;
-      return uint64_t(base) + *off;
+      return (uint64_t(base) + *off) & ~clearLow;
     };
     ConstantRange r = ra.rangeAt(idx, at);
     std::vector<uint64_t> out;
@@ -2214,6 +2226,8 @@ static common::Convention defaultConvForArch(common::Arch a) {
   case common::Arch::AArch64: return common::Convention::AAPCS64;
   case common::Arch::ARM: return common::Convention::AAPCS;
   case common::Arch::BPF: return common::Convention::EBPF;
+  case common::Arch::RISCV64: return common::Convention::LP64D;
+  case common::Arch::RISCV32: return common::Convention::ILP32D;
   }
   return common::Convention::SysV;
 }
@@ -3442,6 +3456,10 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftForImage(ModuleOp module,
 #ifdef KRAFTWERK_HAVE_ARM
   if (image.arch() == BinaryImage::Arch::ARM)
     return arm::liftFunction(module, image, entry, name, opts);
+#endif
+#ifdef KRAFTWERK_HAVE_RISCV
+  if (BinaryImage::isRiscv(image.arch()))
+    return rv::liftFunction(module, image, entry, name, opts);
 #endif
   return liftFunction(module, image, entry, name, opts);
 }

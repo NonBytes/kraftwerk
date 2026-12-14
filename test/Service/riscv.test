@@ -1,0 +1,53 @@
+# RISC-V binaries in the service (Studio, agent tools): MC listing with ABI
+# register names, names at call targets, references completed from auipc/lui
+# pairs and gp-relative operands; the C view under LP64D with FP results in
+# fa0 (a0 holding a scratch constant is not the result), NaN-boxed float
+# results and FP parameters typed double/float from their use, and tp as a
+# special global.
+# REQUIRES: riscv, riscv-cross
+# Lift results are cached in the project database: start without one.
+# RUN: rm -f %t.kraftwerk.db %t.gp.kraftwerk.db %t.nr.kraftwerk.db
+# RUN: %clang-rv64 %S/../Inputs/riscv/more.c -o %t
+# RUN: kraftwerk-server %t --tool=disassemble --tool-args='{"addr":"caller","count":6}' | FileCheck %s --check-prefix=DIS
+# DIS: caller:
+# DIS: addi sp, sp, -32
+# DIS: sd ra, 24(sp)
+# DIS: jal 0x{{[0-9a-f]+}} ; callee_mix
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"caller","view":"c"}' | FileCheck %s --check-prefix=C
+# C: C signature: i64 caller(a0, a1)
+# C: uint64_t caller(uint64_t a0, uint64_t a1) {
+# C: callee_mix(a0, a1);
+# C: callee_mix(a1, ret);
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"fp_mix","view":"c"}' | FileCheck %s --check-prefix=FPD
+# FPD: C signature: double fp_mix(fa0, fa1)
+# FPD: double fp_mix(double fa0, double fa1) {
+# FPD: __builtin_sqrt
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"fp_single","view":"c"}' | FileCheck %s --check-prefix=FPS
+# FPS: C signature: float fp_single(fa0, fa1)
+# FPS: float fp_single(float fa0, float fa1) {
+# FPS-NOT: 0xfffffffeffffffff
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"fp_minmax","view":"c"}' | FileCheck %s --check-prefix=FPM
+# FPM: double fp_minmax(double fa0, double fa1, float fa2) {
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"fp_to_int","view":"c"}' | FileCheck %s --check-prefix=FPI
+# FPI: uint64_t fp_to_int(double fa0, float fa1) {
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"thread_reg","view":"c"}' | FileCheck %s --check-prefix=TP
+# TP: return __kraftwerk_tp ^ a0;
+
+# References: auipc + addi (lla), gp + offset (relaxed), lui + lw/sw, and a
+# call through auipc ra + jalr.
+# RUN: clang --target=riscv64-linux-gnu -march=rv64gc -nostdlib -static -fuse-ld=lld -Wl,--relax-gp %S/../Inputs/riscv/glibc-start.s -o %t.gp
+# RUN: kraftwerk-server %t.gp --tool=disassemble --tool-args='{"addr":"_start","count":4}' | FileCheck %s --check-prefix=LLA
+# LLA: jal 0x{{[0-9a-f]+}} ; load_gp
+# LLA: addi a0, a0, {{[0-9]+}} ; main_impl
+# RUN: kraftwerk-server %t.gp --tool=disassemble --tool-args='{"addr":"main_impl","count":3}' | FileCheck %s --check-prefix=GPREL
+# GPREL: lw a0, -2048(gp) ; counter
+# GPREL: sw a0, -2048(gp) ; counter
+# RUN: clang --target=riscv64-linux-gnu -march=rv64gc -nostdlib -static -fuse-ld=lld -Wl,--no-relax %S/../Inputs/riscv/glibc-start.s -o %t.nr
+# RUN: kraftwerk-server %t.nr --tool=disassemble --tool-args='{"addr":"_start","count":2}' | FileCheck %s --check-prefix=CALL
+# CALL: auipc ra, 0
+# CALL: jalr {{[0-9]+}}(ra) ; load_gp
+# RUN: kraftwerk-server %t.nr --tool=disassemble --tool-args='{"addr":"main_impl","count":5}' | FileCheck %s --check-prefix=LUI
+# LUI: lw a0, {{[0-9]+}}(a1) ; counter
+# LUI: sw a0, {{[0-9]+}}(a1) ; counter
+# RUN: kraftwerk-server %t.gp --tool=lift --tool-args='{"addr":"main_impl","view":"c"}' | FileCheck %s --check-prefix=GPC
+# GPC: counter = t1 + 7;

@@ -91,6 +91,7 @@ add_mlir_library(KraftwerkService
   KraftwerkAArch64
   KraftwerkBPF
   ${KRAFTWERK_ARM_LIB}
+  ${KRAFTWERK_RISCV_LIB}
   KraftwerkDalvik
   KraftwerkJvm
   KraftwerkJvmTarget

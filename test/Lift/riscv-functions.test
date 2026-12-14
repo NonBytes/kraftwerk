@@ -1,0 +1,72 @@
+# RISC-V (RV64GC): compiled functions lifted, JIT-compiled and compared with
+# Unicorn RISCV64 (raw and under LP64D); callees run in Unicorn through the
+# call bridge (caller, tail), system calls against the fake kernel, LR/SC and
+# AMO atomics, the W forms, M-extension edge cases (division by zero,
+# INT_MIN / -1) and F/D with NaN-boxed singles.
+# REQUIRES: riscv, riscv-cross
+# RUN: %clang-rv64 %S/../Inputs/basic.c -o %t.basic
+# RUN: %clang-rv64 %S/../Inputs/riscv/more.c -o %t.more
+# RUN: kraftwerk-difftest %t.basic --trials=50 \
+# RUN:   --func=add3 --func=abs_diff --func=popcount_loop --func=fib:small \
+# RUN:   --func=clamp --func=mix --func=byte_ops --func=divmod --func=rotl13 \
+# RUN:   --func=sign_of --func=sum_array:ptr,small --func=swap_mem:ptr,ptr \
+# RUN:   --func=mul_hi --func=s16 --func=bswap64 --func=switchy \
+# RUN:   | FileCheck %s --check-prefix=BASIC
+# RUN: kraftwerk-difftest %t.basic --trials=50 --abi=lp64d \
+# RUN:   --func=add3 --func=abs_diff --func=popcount_loop --func=fib:small \
+# RUN:   --func=clamp --func=mix --func=byte_ops --func=divmod --func=rotl13 \
+# RUN:   --func=sign_of --func=sum_array:ptr,small --func=swap_mem:ptr,ptr \
+# RUN:   --func=mul_hi --func=s16 --func=bswap64 --func=switchy \
+# RUN:   | FileCheck %s --check-prefix=BASIC
+# BASIC-NOT: FAIL
+# BASIC-COUNT-16: PASS
+
+# Under LP64D the lifted calls pass ra as undefined (it is not an argument);
+# the call bridge returns the callee to its own stop address (caller, tail).
+# RUN: kraftwerk-difftest %t.more --trials=50 \
+# RUN:   --func=local_array:any,small --func=pressure:ptr,small \
+# RUN:   --func=fetch_add:ptr --func=cas32:ptr --func=xchg8:ptr \
+# RUN:   --func=cas_hit:ptr --func=umin16:ptr --func=amo_mix:ptr \
+# RUN:   --func=bitfields --func=sbits --func=wforms --func=mul128_hi \
+# RUN:   --func=smul128_hi --func=mulhsu_like --func=div_raw:edge,edge \
+# RUN:   --func=divw_raw:edge,edge --func=sdiv_any --func=udiv_mod \
+# RUN:   --func=range_check --func=slt_mix --func=loads:ptr,ptr,ptr,ptr \
+# RUN:   --func=stores:ptr --func=copy_big:ptr,ptr --func=thread_reg \
+# RUN:   --func=spills:ptr,small --func=caller --func=tail \
+# RUN:   --func=syscalls:any,ptr,small --func=fp_mix:d,d --func=fp_single:s,s \
+# RUN:   --func=fp_to_int:d,s --func=fp_from_int --func=fp_minmax:d,d,s \
+# RUN:   --func=fp_load:ptr,ptr,small \
+# RUN:   | FileCheck %s --check-prefix=MORE
+# RUN: kraftwerk-difftest %t.more --trials=50 --abi=lp64d \
+# RUN:   --func=local_array:any,small --func=pressure:ptr,small \
+# RUN:   --func=fetch_add:ptr --func=cas32:ptr --func=xchg8:ptr \
+# RUN:   --func=cas_hit:ptr --func=umin16:ptr --func=amo_mix:ptr \
+# RUN:   --func=bitfields --func=sbits --func=wforms --func=mul128_hi \
+# RUN:   --func=smul128_hi --func=mulhsu_like --func=div_raw:edge,edge \
+# RUN:   --func=divw_raw:edge,edge --func=sdiv_any --func=udiv_mod \
+# RUN:   --func=range_check --func=slt_mix --func=loads:ptr,ptr,ptr,ptr \
+# RUN:   --func=stores:ptr --func=copy_big:ptr,ptr --func=thread_reg \
+# RUN:   --func=spills:ptr,small --func=caller --func=tail \
+# RUN:   --func=syscalls:any,ptr,small --func=fp_mix:d,d --func=fp_single:s,s \
+# RUN:   --func=fp_to_int:d,s --func=fp_from_int --func=fp_minmax:d,d,s \
+# RUN:   --func=fp_load:ptr,ptr,small \
+# RUN:   | FileCheck %s --check-prefix=MORE
+# MORE-NOT: FAIL
+# MORE-COUNT-34: PASS
+
+# With stack promotion the callee-saved spills of s0-s11 disappear.
+# RUN: kraftwerk-difftest %t.more --trials=50 --abi=lp64d --promote-stack=lp64d \
+# RUN:   --func=spills:ptr,small --func=local_array:any,small --func=caller \
+# RUN:   | FileCheck %s --check-prefix=PROMOTE
+# PROMOTE-NOT: FAIL
+# PROMOTE-COUNT-3: PASS
+# RUN: kraftwerk-lift %t.more --func=spills --abi=lp64d --promote-stack=lp64d \
+# RUN:   | FileCheck %s --check-prefix=SPILLS
+# SPILLS-LABEL: func.func @spills
+# SPILLS-NOT: mach.store
+# SPILLS: return
+
+# Lifted functions carry the architecture; slt is a signed compare.
+# RUN: kraftwerk-lift %t.basic --func=clamp -O | FileCheck %s --check-prefix=LIFT
+# LIFT: kraftwerk.arch = "riscv64"
+# LIFT: arith.cmpi slt

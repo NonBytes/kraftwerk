@@ -13,6 +13,9 @@
 // AArch64/SemanticsBase.td, keyed on LLVM MC opcode names; a record's `Pred`
 // (C++ over `sb`) selects among several semantics of one opcode.
 //
+// -gen-rv-semantics: the same scheme for include/kraftwerk/Target/RISCV/
+// SemanticsBase.td (kraftwerk::rv::SemBuilder).
+//
 // Body grammar (each element of Sem.Body is one statement):
 //   (bind $x, EXPR)            bind EXPR to x
 //   (set TARGET, EXPR)         TARGET is (op N) | (gpr R) | (reg R, W)
@@ -45,7 +48,8 @@ using namespace llvm;
 
 namespace {
 
-enum class Action { GenX86Semantics, GenA64Semantics, GenDexOpcodes };
+enum class Action { GenX86Semantics, GenA64Semantics, GenRVSemantics,
+                    GenDexOpcodes };
 
 cl::opt<Action> action(
     cl::desc("Action to perform:"),
@@ -53,6 +57,8 @@ cl::opt<Action> action(
                           "Generate x86 semantic functions"),
                clEnumValN(Action::GenA64Semantics, "gen-a64-semantics",
                           "Generate AArch64 semantic functions"),
+               clEnumValN(Action::GenRVSemantics, "gen-rv-semantics",
+                          "Generate RISC-V semantic functions"),
                clEnumValN(Action::GenDexOpcodes, "gen-dex-opcodes",
                           "Generate the Dalvik opcode table")));
 
@@ -321,8 +327,12 @@ bool emitX86Semantics(raw_ostream &os, const RecordKeeper &records) {
   return false;
 }
 
-bool emitA64Semantics(raw_ostream &os, const RecordKeeper &records) {
-  emitSourceFileHeader("AArch64 instruction semantics", os, records);
+/// Semantics keyed on MC opcode names (AArch64, RISC-V): one dispatch
+/// function per opcode, an name -> function table, and the supported list
+/// in namespace `ns`.
+bool emitMCSemantics(raw_ostream &os, const RecordKeeper &records,
+                     StringRef title, StringRef ns) {
+  emitSourceFileHeader(title, os, records);
   SemEmitter emitter(os);
   struct Cand {
     std::string fn, pred;
@@ -353,7 +363,7 @@ bool emitA64Semantics(raw_ostream &os, const RecordKeeper &records) {
   for (const std::string &m : order)
     os << "  {\"" << m << "\", dispatch_" << m << "},\n";
   os << "};\n\n} // namespace\n\n";
-  os << "const char *const kraftwerk::a64::kSupportedOpcodes[] = {\n";
+  os << "const char *const kraftwerk::" << ns << "::kSupportedOpcodes[] = {\n";
   for (const std::string &m : order)
     os << "  \"" << m << "\",\n";
   os << "  nullptr};\n";
@@ -401,7 +411,9 @@ bool dispatch(raw_ostream &os, const RecordKeeper &records) {
   case Action::GenX86Semantics:
     return emitX86Semantics(os, records);
   case Action::GenA64Semantics:
-    return emitA64Semantics(os, records);
+    return emitMCSemantics(os, records, "AArch64 instruction semantics", "a64");
+  case Action::GenRVSemantics:
+    return emitMCSemantics(os, records, "RISC-V instruction semantics", "rv");
   }
   return true;
 }

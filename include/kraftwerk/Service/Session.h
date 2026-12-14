@@ -96,6 +96,12 @@ public:
                                  : x86::Convention::AAPCS;
     if (img && img->arch() == BinaryImage::Arch::BPF)
       return x86::Convention::EBPF;
+    if (img && img->arch() == BinaryImage::Arch::RISCV64)
+      return img->riscvSoftFloat() ? x86::Convention::LP64
+                                   : x86::Convention::LP64D;
+    if (img && img->arch() == BinaryImage::Arch::RISCV32)
+      return img->riscvSoftFloat() ? x86::Convention::ILP32
+                                   : x86::Convention::ILP32D;
     return isAArch64() ? x86::Convention::AAPCS64
            : isX86_32() ? x86::Convention::Cdecl
            : pe         ? x86::Convention::Win64
@@ -107,6 +113,10 @@ public:
       return img->armHardFloat() ? "aapcs-vfp" : "aapcs";
     if (img && img->arch() == BinaryImage::Arch::BPF)
       return "ebpf";
+    if (img && img->arch() == BinaryImage::Arch::RISCV64)
+      return img->riscvSoftFloat() ? "lp64" : "lp64d";
+    if (img && img->arch() == BinaryImage::Arch::RISCV32)
+      return img->riscvSoftFloat() ? "ilp32" : "ilp32d";
     return isAArch64() ? "aapcs64" : isX86_32() ? "cdecl" : pe ? "win64" : "sysv";
   }
   /// The current image; copies of the pointer stay valid when the loader

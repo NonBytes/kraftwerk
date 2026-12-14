@@ -1,0 +1,12 @@
+# RV32 instruction forms: random encodings decoded for RV32 (c.jal, c.flw
+# and c.fsw instead of RV64's c.addiw/c.ld/c.sd; no W forms), lifted and
+# compared as one instruction with Unicorn RISCV32 and with qemu-riscv32
+# (-cpu max: Zb*, Zicond, Zfa, Zfh, NaN boxing).
+# REQUIRES: riscv
+# RUN: kraftwerk-difftest --forms --arch=riscv32 --variants=1 --trials=20 \
+# RUN:   | FileCheck %s
+# CHECK-NOT: FAIL
+# CHECK: encodings of {{[0-9]+}} opcodes, 0 failed
+# RUN: kraftwerk-lift --arch=riscv32 --list-semantics 2>&1 | FileCheck %s --check-prefix=NAMES
+# NAMES-NOT: unknown MC opcode
+# NAMES: C_JAL

@@ -1,0 +1,14 @@
+# RISC-V instruction forms: random 16- and 32-bit encodings of every opcode
+# with a semantic (one each), lifted and compared with Unicorn RISCV64 as a
+# single instruction. Unicorn's QEMU 5 lacks Zb*, Zicond, Zfa, Zfh and
+# Zacas/Zabha: those opcodes run against qemu-riscv64 (riscv-qemu.test).
+# REQUIRES: riscv
+# RUN: kraftwerk-difftest --forms --arch=riscv64 --variants=1 --trials=20 \
+# RUN:   | FileCheck %s
+# CHECK-NOT: FAIL
+# CHECK: encodings of {{[0-9]+}} opcodes, 0 failed
+
+# Every opcode name in the semantics exists in the linked LLVM.
+# RUN: kraftwerk-lift --arch=riscv64 --list-semantics 2>&1 | FileCheck %s --check-prefix=NAMES
+# NAMES-NOT: unknown MC opcode
+# NAMES: ADDI

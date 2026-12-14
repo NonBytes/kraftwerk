@@ -121,6 +121,49 @@ const ArchInfo kBpf = {Arch::BPF,
                        /*numFlags=*/0,
                        /*pointerBytes=*/8};
 
+// RISC-V (RV64): x1-x31 (x0 is the zero register, not state), f0-f31 as
+// 64-bit values (NaN-boxed singles), frm, v0-v31 (VLEN = 128 bits), vl,
+// vtype, memory. Index i < 31 is x(i+1).
+namespace rvl {
+constexpr unsigned kX = 31, kF = 32, kV = 32;
+constexpr unsigned kRa = 0, kSp = 1, kF0 = kX, kFrm = kF0 + kF,
+                   kV0 = kFrm + 1, kVl = kV0 + kV, kVtype = kVl + 1,
+                   kMem = kVtype + 1;
+const char *const kXNames[] = {
+    "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1",
+    "a2", "a3", "a4", "a5", "a6", "a7", "s2", "s3", "s4", "s5", "s6",
+    "s7", "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6"};
+const char *const kFNames[] = {
+    "ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7",
+    "fs0", "fs1", "fa0", "fa1", "fa2", "fa3", "fa4", "fa5",
+    "fa6", "fa7", "fs2", "fs3", "fs4", "fs5", "fs6", "fs7",
+    "fs8", "fs9", "fs10", "fs11", "ft8", "ft9", "ft10", "ft11"};
+} // namespace rvl
+
+const ArchInfo kRv64 = {Arch::RISCV64,
+                        "riscv64",
+                        rvl::kMem + 1,
+                        rvl::kMem,
+                        rvl::kSp,
+                        /*linkReg=*/rvl::kRa,
+                        /*callPushBytes=*/0,
+                        rvl::kX,
+                        /*flagIdx0=*/rvl::kMem,
+                        /*numFlags=*/0,
+                        /*pointerBytes=*/8};
+
+const ArchInfo kRv32 = {Arch::RISCV32,
+                        "riscv32",
+                        rvl::kMem + 1,
+                        rvl::kMem,
+                        rvl::kSp,
+                        /*linkReg=*/rvl::kRa,
+                        /*callPushBytes=*/0,
+                        rvl::kX,
+                        /*flagIdx0=*/rvl::kMem,
+                        /*numFlags=*/0,
+                        /*pointerBytes=*/4};
+
 } // namespace
 
 const ArchInfo &common::archInfo(Arch a) {
@@ -129,6 +172,8 @@ const ArchInfo &common::archInfo(Arch a) {
   case Arch::X86_32: return kX86_32;
   case Arch::ARM: return kArm;
   case Arch::BPF: return kBpf;
+  case Arch::RISCV64: return kRv64;
+  case Arch::RISCV32: return kRv32;
   case Arch::X86_64: break;
   }
   return kX86;
@@ -148,6 +193,10 @@ StateRole ArchInfo::role(unsigned i) const {
                                                 : StateRole::Vector;
   if (arch == Arch::ARM)
     return i == arml::kTpidr ? StateRole::Special : StateRole::Vector;
+  if (isRiscv())
+    return i == rvl::kFrm || i == rvl::kVl || i == rvl::kVtype
+               ? StateRole::Special
+               : StateRole::Vector;
   return i == a64l::kTpidr ? StateRole::Special : StateRole::Vector;
 }
 
@@ -185,6 +234,18 @@ std::string ArchInfo::valueName(unsigned i) const {
   }
   if (arch == Arch::BPF)
     return "r" + std::to_string(i);
+  if (isRiscv()) {
+    using namespace rvl;
+    if (i < kF0)
+      return kXNames[i];
+    if (i < kFrm)
+      return kFNames[i - kF0];
+    if (i == kFrm)
+      return "frm";
+    if (i < kVl)
+      return "v" + std::to_string(i - kV0);
+    return i == kVl ? "vl" : "vtype";
+  }
   using namespace a64l;
   if (i < kX)
     return "x" + std::to_string(i);
@@ -208,7 +269,8 @@ SmallVector<Type> ArchInfo::types(MLIRContext *ctx) const {
       out.push_back(IntegerType::get(ctx, 1));
       break;
     case StateRole::Vector:
-      out.push_back(IntegerType::get(ctx, arch == Arch::ARM ? 64 : 128));
+      out.push_back(IntegerType::get(
+          ctx, arch == Arch::ARM || (isRiscv() && i < rvl::kV0) ? 64 : 128));
       break;
     default:
       out.push_back(IntegerType::get(ctx, 64));
@@ -231,6 +293,44 @@ const ArchInfo *common::archOf(func::FuncOp fn) {
   return a;
 }
 
+namespace {
+struct ArchRow {
+  Arch arch;
+  BinaryImage::Arch image;
+};
+const ArchRow kArchRows[] = {
+    {Arch::X86_64, BinaryImage::Arch::X86_64},
+    {Arch::AArch64, BinaryImage::Arch::AArch64},
+    {Arch::X86_32, BinaryImage::Arch::X86_32},
+    {Arch::ARM, BinaryImage::Arch::ARM},
+    {Arch::BPF, BinaryImage::Arch::BPF},
+    {Arch::RISCV64, BinaryImage::Arch::RISCV64},
+    {Arch::RISCV32, BinaryImage::Arch::RISCV32},
+};
+} // namespace
+
+std::optional<Arch> common::archOfImage(BinaryImage::Arch a) {
+  for (const ArchRow &r : kArchRows)
+    if (r.image == a)
+      return r.arch;
+  return std::nullopt;
+}
+
+BinaryImage::Arch common::imageArch(Arch a) {
+  for (const ArchRow &r : kArchRows)
+    if (r.arch == a)
+      return r.image;
+  return BinaryImage::Arch::Unknown;
+}
+
+bool common::archSupported(Arch a) {
+#ifndef KRAFTWERK_HAVE_RISCV
+  if (a == Arch::RISCV64 || a == Arch::RISCV32)
+    return false;
+#endif
+  return true;
+}
+
 std::optional<Arch> common::parseArch(StringRef name) {
   if (name == "x86_64" || name == "x86-64")
     return Arch::X86_64;
@@ -242,5 +342,9 @@ std::optional<Arch> common::parseArch(StringRef name) {
     return Arch::ARM;
   if (name == "bpf" || name == "ebpf" || name == "bpfel" || name == "bpfeb")
     return Arch::BPF;
+  if (name == "riscv64" || name == "rv64")
+    return Arch::RISCV64;
+  if (name == "riscv32" || name == "rv32")
+    return Arch::RISCV32;
   return std::nullopt;
 }

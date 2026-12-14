@@ -326,9 +326,13 @@ export async function loadSession(session: SessionInfo | null) {
     } catch { /* none */ }
     return;
   }
+  const isRv64 = (a?: string) => a === 'lp64d' || a === 'lp64';
+  const isRv32 = (a?: string) => a === 'ilp32d' || a === 'ilp32';
   if (session.kind !== 'dex' && state.liftOptions.abi &&
       ((state.liftOptions.abi === 'aapcs64') !== (session.abi === 'aapcs64') ||
-       (state.liftOptions.abi === 'ebpf') !== (session.abi === 'ebpf')))
+       (state.liftOptions.abi === 'ebpf') !== (session.abi === 'ebpf') ||
+       isRv64(state.liftOptions.abi) !== isRv64(session.abi) ||
+       isRv32(state.liftOptions.abi) !== isRv32(session.abi)))
     setLiftOptions({ abi: '' });
   if (session.kind === 'dex') {
     await loadDexSession(session.name, session.format);
@@ -342,8 +346,8 @@ export async function loadSession(session: SessionInfo | null) {
     return;
   }
   // The binary decides the calling convention: win64 for PE, aapcs64 for
-  // AArch64, sysv for other ELF and x86-64 Mach-O
-  // (the toolbar can still change it for this session).
+  // AArch64, lp64d/lp64 (ilp32d/ilp32) for RV64 (RV32), sysv for other ELF
+  // and x86-64 Mach-O (the toolbar can still change it for this session).
   if (state.liftOptions.abi !== session.abi) setLiftOptions({ abi: session.abi });
   if (session.snapshot && !state.liftOptions.snapshot) setLiftOptions({ snapshot: true });
   setStatus(`Loading ${session.name}…`);

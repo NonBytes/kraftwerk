@@ -14,6 +14,8 @@
 #ifndef KRAFTWERK_TARGET_COMMON_ARCHSTATE_H
 #define KRAFTWERK_TARGET_COMMON_ARCHSTATE_H
 
+#include "kraftwerk/Support/BinaryImage.h"
+
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Types.h"
 #include "llvm/ADT/SmallVector.h"
@@ -29,7 +31,10 @@ namespace kraftwerk::common {
 /// write in 64-bit mode leaves it), r8-r15 unused.
 /// ARM (ARMv7-A, A32 and T32) likewise: 32-bit registers in 64-bit
 /// containers, d0-d31 as 64-bit values.
-enum class Arch { X86_64, AArch64, X86_32, ARM, BPF };
+/// RISCV64 (RV64GC): x1-x31 and f0-f31 as 64-bit values (x0 is not state);
+/// RISCV32 (RV32GC): the same layout, x registers holding 32-bit values
+/// zero-extended (as i386 and ARM).
+enum class Arch { X86_64, AArch64, X86_32, ARM, BPF, RISCV64, RISCV32 };
 
 /// What a state value is.
 enum class StateRole { GPR, StackPointer, Flag, Vector, Special, Memory };
@@ -56,6 +61,9 @@ struct ArchInfo {
   unsigned pointerBytes = 8;
 
   bool isX86() const { return arch == Arch::X86_64 || arch == Arch::X86_32; }
+  bool isRiscv() const {
+    return arch == Arch::RISCV64 || arch == Arch::RISCV32;
+  }
 
   StateRole role(unsigned i) const;
   std::string valueName(unsigned i) const;
@@ -71,6 +79,15 @@ constexpr llvm::StringLiteral kArchAttr = "kraftwerk.arch";
 /// x86-64 without one. Null if the function's arguments are not a full
 /// machine state of that architecture (not a lifted function).
 const ArchInfo *archOf(mlir::func::FuncOp fn);
+
+/// The lifter architecture of an image's architecture (none for Unknown),
+/// and back: one table, so a new architecture is one row.
+std::optional<Arch> archOfImage(BinaryImage::Arch a);
+BinaryImage::Arch imageArch(Arch a);
+
+/// Whether this build has a front end for `a` (RISC-V needs an LLVM with
+/// the RISCV target, KRAFTWERK_HAVE_RISCV).
+bool archSupported(Arch a);
 
 /// The architecture named `name` ("x86_64"/"x86-64", "aarch64"/"arm64",
 /// "i386"/"x86", "arm"/"armv7").

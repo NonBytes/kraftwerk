@@ -5283,10 +5283,7 @@ void addRoutes(httplib::Server &svr) {
                   for (const service::RttiVtable &v : c.vtables)
                     if (v.offset == 0) {
                       auto img = cs->image();
-                      unsigned pb = img->arch() == BinaryImage::Arch::X86_32 ||
-                                            img->arch() == BinaryImage::Arch::ARM
-                                        ? 4
-                                        : 8;
+                      unsigned pb = img->pointerBytes();
                       o["thisVftable"] = json::Object{{"addr", hex(v.addr)}, {"ptr", int64_t(pb)}};
                       break;
                     }

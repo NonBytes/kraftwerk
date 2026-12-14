@@ -81,7 +81,8 @@ static cl::opt<std::string> inputFile(cl::Positional, cl::Optional,
 static cl::list<std::string> funcs("func", cl::desc("NAME[:argkinds]"));
 static cl::opt<bool> forms("forms", cl::desc("test the instruction forms"));
 static cl::opt<std::string> archOpt(
-    "arch", cl::desc("architecture of --forms: x86-64 (default) or aarch64"),
+    "arch", cl::desc("architecture of --forms: x86-64 (default), aarch64, arm, "
+                    "riscv64 or riscv32"),
     cl::init("x86-64"));
 static cl::opt<unsigned> samplesOpt(
     "samples", cl::init(4'000'000),
@@ -115,7 +116,8 @@ static cl::opt<std::string> reference(
     "reference", cl::init("unicorn"),
     cl::desc("what the lifted code is compared with: unicorn, or host (run "
              "the original bytes on this CPU; no Windows environment, call "
-             "bridge or loader emulation). VEX forms always use host"));
+             "bridge or loader emulation). VEX forms always use host. "
+             "RISC-V forms: unicorn or qemu (qemu-riscv64 -cpu max)"));
 static cl::opt<bool> bridgeCalls(
     "bridge-calls",
     cl::desc("run callees of the tested function in Unicorn (on the same "
@@ -2460,8 +2462,15 @@ int main(int argc, char **argv) {
   a64.verbose = verbose;
   a64.resolve = resolve;
   a64.mba = mbaSimplify;
+  a64.reference = reference;
   if (forms && (archOpt == "aarch64" || archOpt == "arm64"))
     return runA64Forms(ctx, a64);
+#ifdef KRAFTWERK_HAVE_RISCV
+  if (forms && (archOpt == "riscv64" || archOpt == "rv64"))
+    return runRvForms(ctx, a64, /*rv32=*/false);
+  if (forms && (archOpt == "riscv32" || archOpt == "rv32"))
+    return runRvForms(ctx, a64, /*rv32=*/true);
+#endif
 #ifdef KRAFTWERK_HAVE_ARM
   if (forms && (archOpt == "arm" || archOpt == "thumb" || archOpt == "a32"))
     return runArmForms(ctx, a64, archOpt == "thumb", archOpt == "a32");
@@ -2480,6 +2489,12 @@ int main(int argc, char **argv) {
   }
   for (const std::string &n : image->loadNotes())
     errs() << inputFile << ": note: " << n << "\n";
+#ifdef KRAFTWERK_HAVE_RISCV
+  if (BinaryImage::isRiscv(image->arch()))
+    return runRvFunctions(ctx, *image,
+                          std::vector<std::string>(funcs.begin(), funcs.end()),
+                          a64);
+#endif
 #ifdef KRAFTWERK_HAVE_ARM
   if (image->arch() == BinaryImage::Arch::ARM)
     return runArmFunctions(ctx, *image,

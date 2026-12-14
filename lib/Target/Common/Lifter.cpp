@@ -273,8 +273,13 @@ FailureOr<func::FuncOp> FunctionLifter::lift(uint64_t entry, StringRef name) {
     blocks[l] = blk;
   }
   b.setInsertionPointToEnd(entryBlock);
-  cf::BranchOp::create(b, fn.getLoc(), blocks.at(entry),
-                       entryBlock->getArguments());
+  SmallVector<Value> entryState(entryBlock->getArguments());
+  for (auto [idx, value] : opts.entryConstants)
+    if (idx < entryState.size())
+      if (auto it = dyn_cast<IntegerType>(entryState[idx].getType()))
+        entryState[idx] = arith::ConstantOp::create(
+            b, fn.getLoc(), it, b.getIntegerAttr(it, int64_t(value)));
+  cf::BranchOp::create(b, fn.getLoc(), blocks.at(entry), entryState);
 
   for (auto &[leader, blk] : blocks) {
     if (opts.info)

@@ -677,7 +677,7 @@ std::optional<DebugImport> dbg::importDwarf(StringRef path, const BinaryImage &i
   DebugImport imp;
   imp.kind = "dwarf";
   imp.source = "DWARF: " + path.str();
-  uint64_t ptrSize = image.arch() == BinaryImage::Arch::X86_32 || image.arch() == BinaryImage::Arch::ARM ? 4 : 8;
+  uint64_t ptrSize = image.pointerBytes();
   dbg::TypeSink sink(platform, imp);
   DwarfTypes types{*ctx, sink, ptrSize, {}, {}, false, {}};
   // Each unit with its DIEs. A skeleton unit (DWARF 5 split, or the GNU

@@ -132,7 +132,8 @@ function PseudoCMissing() {
   if (!o?.abi) missing.push('an ABI');
   if (o?.returns !== 'rax') {
     const abiName = o?.abi || session?.abi;
-    const retName = abiName === 'aapcs64' ? 'x0' : abiName === 'ebpf' ? 'r0' : 'rax';
+    const retName = abiName === 'aapcs64' ? 'x0' : abiName === 'ebpf' ? 'r0'
+      : abiName === 'lp64d' || abiName === 'lp64' || abiName === 'ilp32d' || abiName === 'ilp32' ? 'a0' : 'rax';
     missing.push(`returns: ${retName} (the C signature)`);
   }
   if (!o?.optimize) missing.push('-O (LLVM optimization)');

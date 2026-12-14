@@ -105,6 +105,9 @@ if getattr(config, "kraftwerk_have_simba", False):
 # ARMv7 front end (an LLVM with the ARM target).
 if getattr(config, "kraftwerk_have_arm", False):
     config.available_features.add("arm")
+# RISC-V front end (an LLVM with the RISCV target).
+if getattr(config, "kraftwerk_have_riscv", False):
+    config.available_features.add("riscv")
 
 # The difftest runs VEX code on this CPU (Unicorn cannot execute it).
 def host_cpu_flags():
@@ -147,6 +150,39 @@ if can_cross_aarch64():
          "-fno-stack-protector -nostdlib -static -fuse-ld=lld -Wl,-e,0 "
          "-fno-asynchronous-unwind-tables"))
 
+# RISC-V test programs: clang cross-compiles them for rv64gc without a
+# sysroot, as for AArch64.
+def can_cross_riscv():
+    import subprocess, tempfile
+    if not shutil.which("clang") or not shutil.which("ld.lld"):
+        return False
+    with tempfile.TemporaryDirectory() as d:
+        src = os.path.join(d, "t.c")
+        with open(src, "w") as f:
+            f.write("long f(long x){return x+1;}\n")
+        r = subprocess.run(["clang", "--target=riscv64-linux-gnu",
+                            "-march=rv64gc", "-O2", "-nostdlib", "-static",
+                            "-fuse-ld=lld", "-Wl,-e,0", src, "-o",
+                            os.path.join(d, "t")], capture_output=True)
+        return r.returncode == 0
+
+if can_cross_riscv():
+    config.available_features.add("riscv-cross")
+    config.substitutions.append(
+        ("%clang-rv64", "clang --target=riscv64-linux-gnu -march=rv64gc -O2 "
+         "-fno-vectorize -fno-slp-vectorize -fno-stack-protector -nostdlib "
+         "-static -fuse-ld=lld -Wl,-e,0 -fno-asynchronous-unwind-tables"))
+    # RVV 1.0: clang's loop vectorizer on (scalable vectors).
+    config.substitutions.append(
+        ("%clang-rvv", "clang --target=riscv64-linux-gnu -march=rv64gcv -O2 "
+         "-fno-stack-protector -nostdlib -static -fuse-ld=lld -Wl,-e,0 "
+         "-fno-asynchronous-unwind-tables"))
+    # RV32 (ILP32D); -march is left to the test (rv32gc, + Zb*).
+    config.substitutions.append(
+        ("%clang-rv32", "clang --target=riscv32-linux-gnu -O2 -fno-math-errno "
+         "-fno-vectorize -fno-slp-vectorize -fno-stack-protector -nostdlib "
+         "-static -fuse-ld=lld -Wl,-e,0 -fno-asynchronous-unwind-tables"))
+
 # eBPF test programs: clang compiles them directly to ET_REL ELF objects.
 def can_cross_bpf():
     import subprocess, tempfile
@@ -173,8 +209,16 @@ if ndk_clangs:
     config.available_features.add("ndk")
     config.substitutions.append(("%ndk-clang", ndk_clangs[-1]))
     config.substitutions.append(("%ndk-strip", os.path.join(os.path.dirname(ndk_clangs[-1]), "llvm-strip")))
+ndk_rv_clangs = sorted(glob.glob(os.path.join(os.environ.get("HOME", ""), "Android", "Sdk", "ndk", "*", "toolchains", "llvm", "prebuilt", "linux-x86_64", "bin", "riscv64-linux-android3[5-9]-clang")))
+if ndk_rv_clangs:
+    config.available_features.add("ndk-riscv")
+    config.substitutions.append(("%ndk-rv-clang", ndk_rv_clangs[-1]))
 
 # qemu-aarch64 (user mode): a second reference where Unicorn's QEMU 5 is
 # wrong.
 if shutil.which("qemu-aarch64"):
     config.available_features.add("qemu-aarch64")
+if shutil.which("qemu-riscv64"):
+    config.available_features.add("qemu-riscv64")
+if shutil.which("qemu-riscv32"):
+    config.available_features.add("qemu-riscv32")

@@ -1,0 +1,47 @@
+# RV32 (RV32GC, ILP32D): x registers hold 32-bit values zero-extended in the
+# 64-bit state. Compiled functions are lifted, JIT-compiled and compared
+# with Unicorn RISCV32 (raw, under ILP32D, with stack promotion and with
+# resolution): the XLEN-dependent operations (signed compares, right
+# shifts, 5-bit shift amounts, mulh*, signed division, Zbb counts, rotates,
+# Zbs bit indices), 64-bit arithmetic in register pairs, loads and stores
+# at addresses that wrap at 32 bits, calls (recursive ones: the call bridge
+# stops at the real return address only at the caller's stack depth),
+# double and float arguments.
+# REQUIRES: riscv, riscv-cross
+# RUN: %clang-rv32 -march=rv32gc %S/../Inputs/riscv/rv32.c -o %t
+# RUN: %clang-rv32 -march=rv32gc_zba_zbb_zbs %S/../Inputs/riscv/rv32.c -o %t.zb
+# RUN: kraftwerk-lift %t --survey | FileCheck %s --check-prefix=SURVEY
+# SURVEY: functions: 24 (0 found through calls), lifted without gaps: 24
+# RUN: kraftwerk-difftest %t --trials=50 \
+# RUN:   --func=add3 --func=slt_mix:edge,edge --func=shifts:edge,edge,edge \
+# RUN:   --func=mulh_mix:edge,edge --func=divmod:edge,edge \
+# RUN:   --func=branchy:edge,edge --func=clamp \
+# RUN:   --func=add64:edge,edge,edge,edge --func=shl64:any,any,small \
+# RUN:   --func=sra64:any,any,small --func=mul64 \
+# RUN:   --func=cmp64:edge,edge,edge,edge --func=sext_ops \
+# RUN:   --func=popcount_loop --func=fib:0x12 --func=sum_array:ptr,small \
+# RUN:   --func=store_mix:ptr --func=caller --func=fp_mix:d,d \
+# RUN:   --func=fp_single:s,s --func=fp_to_int:d,s --func=fp_from_int \
+# RUN:   --func=switch_dense:small | FileCheck %s --check-prefix=FN
+# RUN: kraftwerk-difftest %t --trials=50 --abi=ilp32d \
+# RUN:   --func=add3 --func=slt_mix:edge,edge --func=shifts:edge,edge,edge \
+# RUN:   --func=mulh_mix:edge,edge --func=divmod:edge,edge \
+# RUN:   --func=branchy:edge,edge --func=clamp \
+# RUN:   --func=add64:edge,edge,edge,edge --func=shl64:any,any,small \
+# RUN:   --func=sra64:any,any,small --func=mul64 \
+# RUN:   --func=cmp64:edge,edge,edge,edge --func=sext_ops \
+# RUN:   --func=popcount_loop --func=fib:0x12 --func=sum_array:ptr,small \
+# RUN:   --func=store_mix:ptr --func=caller --func=fp_mix:d,d \
+# RUN:   --func=fp_single:s,s --func=fp_to_int:d,s --func=fp_from_int \
+# RUN:   --func=switch_dense:small | FileCheck %s --check-prefix=FN
+# FN-NOT: FAIL
+# FN-COUNT-23: PASS
+# RUN: kraftwerk-difftest %t --trials=30 --resolve --func=switch_dense:small \
+# RUN:   --func=fib:0x10 --func=branchy:edge,edge | FileCheck %s --check-prefix=RES
+# RES-NOT: FAIL
+# RES-COUNT-3: PASS
+# RUN: kraftwerk-difftest %t.zb --trials=50 --func=zbb_ops:edge,edge \
+# RUN:   --func=zbs_ops:edge,edge --func=shifts:edge,edge,edge \
+# RUN:   | FileCheck %s --check-prefix=ZB
+# ZB-NOT: FAIL
+# ZB-COUNT-3: PASS

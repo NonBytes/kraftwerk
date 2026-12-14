@@ -65,13 +65,11 @@ Session::open(const std::string &path) {
   auto img = BinaryImage::load(path);
   if (!img)
     return img.takeError();
-  if (img->arch() != BinaryImage::Arch::X86_64 &&
-      img->arch() != BinaryImage::Arch::X86_32 &&
-      img->arch() != BinaryImage::Arch::ARM &&
-      img->arch() != BinaryImage::Arch::BPF &&
-      img->arch() != BinaryImage::Arch::AArch64)
+  if (auto a = common::archOfImage(img->arch());
+      !a || !common::archSupported(*a))
     return llvm::createStringError(
-        "only x86-64, i386, ARM, AArch64 and eBPF binaries are supported");
+        "only x86-64, i386, ARM, AArch64, eBPF and (with an LLVM that has "
+        "the RISCV target) RISC-V binaries are supported");
   std::unique_ptr<Session> s(new Session());
   s->filePath = path;
   s->snapshotOpen = openAsSnapshot;
@@ -263,7 +261,7 @@ std::optional<std::pair<uint64_t, std::string>> Session::virtualTarget(uint64_t 
   auto r = rtti();
   auto img = image();
   const unsigned pb =
-      img->arch() == BinaryImage::Arch::X86_32 || img->arch() == BinaryImage::Arch::ARM ? 4 : 8;
+      img->pointerBytes();
   auto it = r->slotsOf.find(method);
   if (offset < 0 || offset % pb || it == r->slotsOf.end())
     return std::nullopt;
@@ -1508,7 +1506,7 @@ std::map<uint64_t, std::vector<Xref>> Session::computeXrefs(const std::vector<Fu
   {
     auto img = image();
     const unsigned pb =
-        img->arch() == BinaryImage::Arch::X86_32 || img->arch() == BinaryImage::Arch::ARM ? 4 : 8;
+        img->pointerBytes();
     std::vector<uint64_t> targets = strings;
     for (const FunctionInfo &f : fs)
       targets.push_back(f.addr);

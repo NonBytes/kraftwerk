@@ -11,6 +11,11 @@
 #include "llvm/MC/MCInst.h"
 #endif
 
+#ifdef KRAFTWERK_HAVE_RISCV
+#include "kraftwerk/Target/RISCV/Decoder.h"
+#include "llvm/MC/MCInst.h"
+#endif
+
 #include "llvm/MC/MCInstrDesc.h"
 #include "llvm/Support/FormatVariadic.h"
 
@@ -258,6 +263,180 @@ static Insn decodeBpf(const BinaryImage &image, uint64_t addr) {
   return out;
 }
 
+#ifdef KRAFTWERK_HAVE_RISCV
+namespace {
+/// Instructions whose last two operands are a base register and a 12-bit
+/// offset that completes an auipc/lui pair (%pcrel_lo / %lo) or is
+/// relative to gp.
+bool rvBasePlusOffset(llvm::StringRef n) {
+  static const char *const kNames[] = {
+      "ADDI", "LB",  "LH",  "LW",  "LD",  "LBU", "LHU", "LWU", "SB",  "SH",
+      "SW",   "SD",  "FLH", "FLW", "FLD", "FSH", "FSW", "FSD", "JALR"};
+  for (const char *k : kNames)
+    if (n == k)
+      return true;
+  return false;
+}
+
+/// x register number of operand i (0 for x0), or -1.
+int rvX(rv::Decoder &dec, const llvm::MCInst &inst, unsigned i) {
+  if (i >= inst.getNumOperands() || !inst.getOperand(i).isReg())
+    return -1;
+  rv::RegRef r = dec.reg(inst.getOperand(i).getReg());
+  if (r.kind == rv::RegRef::ZR)
+    return 0;
+  return r.kind == rv::RegRef::X ? int(r.idx) : -1;
+}
+
+/// Whether `inst` writes x`r` (its first operand is a def).
+bool rvWrites(rv::Decoder &dec, const llvm::MCInst &inst, int r) {
+  const llvm::MCInstrDesc &d = dec.desc(inst.getOpcode());
+  for (unsigned i = 0; i < d.getNumDefs(); ++i)
+    if (rvX(dec, inst, i) == r)
+      return true;
+  return false;
+}
+} // namespace
+
+/// RISC-V through LLVM MC (2- and 4-byte instructions). References: the
+/// instruction that completes an auipc or lui pair gets the full address
+/// (memRef; absRef for lui + addi, which may be a number), found by
+/// decoding back up to 16 bytes with nothing in between writing the
+/// register; gp-relative operands use the
+/// image's global pointer. Calls through `auipc ra; jalr ra, lo(ra)` and
+/// tail calls through `auipc t1; jr lo(t1)` get their target.
+static Insn decodeRv(const BinaryImage &image, uint64_t addr) {
+  Insn out;
+  out.addr = addr;
+  llvm::ArrayRef<uint8_t> bytes = image.bytesAt(addr);
+  const bool rv32 = image.arch() == BinaryImage::Arch::RISCV32;
+  const uint64_t mask = rv32 ? 0xffffffffull : ~0ull;
+  rv::Decoder &dec = rv::Decoder::get(rv32);
+  llvm::MCInst inst;
+  unsigned size = 0;
+  if (bytes.size() < 2 || (addr & 1) || !dec.decode(bytes, addr, inst, size)) {
+    out.kind = Insn::Kind::Invalid;
+    out.length = bytes.size() >= 2 && !(addr & 1)
+                     ? std::min<unsigned>(rv::Decoder::lengthOf(bytes[0]),
+                                          bytes.size())
+                     : 1;
+    if (bytes.empty()) {
+      out.text = "?? (unmapped)";
+      out.mnemonic = "db";
+      return out;
+    }
+    out.bytes.assign(bytes.begin(), bytes.begin() + out.length);
+    uint32_t w = 0;
+    for (unsigned i = out.length; i-- > 0;)
+      w = (w << 8) | bytes[i];
+    out.mnemonic = out.length == 1 ? "db" : out.length == 2 ? ".2byte" : ".4byte";
+    out.text = out.length == 1 ? llvm::formatv("db 0x{0:x-2}", w).str()
+               : out.length == 2 ? llvm::formatv(".2byte 0x{0:x-4}", w).str()
+                                 : llvm::formatv(".4byte 0x{0:x-8}", w).str();
+    return out;
+  }
+  out.length = size;
+  out.bytes.assign(bytes.begin(), bytes.begin() + size);
+  out.text = dec.print(inst, addr);
+  out.mnemonic = llvm::StringRef(out.text).split(' ').first.str();
+  llvm::StringRef name = dec.opcodeName(inst.getOpcode());
+  auto immAt = [&](unsigned i) -> std::optional<int64_t> {
+    if (i < inst.getNumOperands() && inst.getOperand(i).isImm())
+      return inst.getOperand(i).getImm();
+    return std::nullopt;
+  };
+
+  // The address a base + offset operand pair computes, when known.
+  std::optional<uint64_t> pairAddr;
+  bool pairPcRel = false;
+  unsigned n = inst.getNumOperands();
+  if (rvBasePlusOffset(name) && n >= 2) {
+    int base = rvX(dec, inst, n - 2);
+    std::optional<int64_t> off = immAt(n - 1);
+    if (base == 3 && off && image.riscvGlobalPointer()) {
+      pairAddr = (*image.riscvGlobalPointer() + uint64_t(*off)) & mask;
+      pairPcRel = true;
+    } else if (base > 0 && off) {
+      for (uint64_t back = 2; back <= 16 && back <= addr; back += 2) {
+        uint64_t p = addr - back;
+        llvm::MCInst hi;
+        unsigned hs = 0;
+        if (!dec.decode(image.bytesAt(p), p, hi, hs) || hs != 4)
+          continue;
+        llvm::StringRef hn = dec.opcodeName(hi.getOpcode());
+        if ((hn != "AUIPC" && hn != "LUI") || rvX(dec, hi, 0) != base)
+          continue;
+        // Decode forward: it must reach addr with nothing writing base.
+        uint64_t q = p + 4;
+        bool ok = true;
+        while (ok && q < addr) {
+          llvm::MCInst mid;
+          unsigned ms = 0;
+          ok = dec.decode(image.bytesAt(q), q, mid, ms) &&
+               !rvWrites(dec, mid, base);
+          q += ms;
+        }
+        if (!ok || q != addr)
+          continue;
+        int64_t upper = int64_t(int32_t(uint32_t(hi.getOperand(1).getImm())
+                                        << 12));
+        pairPcRel = hn == "AUIPC";
+        pairAddr = ((pairPcRel ? p : 0) + uint64_t(upper) + uint64_t(*off)) &
+                   mask;
+        break;
+      }
+    }
+  }
+
+  int rd = rvX(dec, inst, 0);
+  auto direct = [&] {
+    if (auto t = dec.branchTarget(inst, addr, size))
+      out.target = *t & mask;
+  };
+  if (name == "JAL") {
+    direct();
+    out.kind = rd == 0 ? Insn::Kind::Jump : Insn::Kind::Call;
+  } else if (name == "C_JAL") { // RV32
+    direct();
+    out.kind = Insn::Kind::Call;
+  } else if (name == "C_J") {
+    direct();
+    out.kind = Insn::Kind::Jump;
+  } else if (name == "JALR") {
+    int rs = rvX(dec, inst, 1);
+    if (rd == 0 && rs == 1 && immAt(2).value_or(1) == 0) {
+      out.kind = Insn::Kind::Ret;
+    } else {
+      if (pairAddr)
+        out.target = *pairAddr & ~1ull;
+      bool call = rd != 0;
+      out.kind = call ? (out.target ? Insn::Kind::Call : Insn::Kind::IndirectCall)
+                      : (out.target ? Insn::Kind::Jump : Insn::Kind::IndirectJump);
+    }
+    pairAddr.reset();
+  } else if (name == "C_JR") {
+    out.kind = rvX(dec, inst, 0) == 1 ? Insn::Kind::Ret : Insn::Kind::IndirectJump;
+  } else if (name == "C_JALR") {
+    out.kind = Insn::Kind::IndirectCall;
+  } else if (dec.desc(inst.getOpcode()).isConditionalBranch()) {
+    direct();
+    out.kind = Insn::Kind::CondJump;
+  } else if (name == "EBREAK" || name == "C_EBREAK" || name == "UNIMP" ||
+             name == "C_UNIMP") {
+    out.kind = Insn::Kind::Trap;
+  }
+  // A lui + addi pair may be a plain number; through a load or store it is
+  // an address.
+  if (pairAddr) {
+    if (pairPcRel || name != "ADDI")
+      out.memRef = *pairAddr;
+    else
+      out.absRef = *pairAddr;
+  }
+  return out;
+}
+#endif
+
 Insn Disassembler::decode(const BinaryImage &image, uint64_t addr) const {
   if (image.arch() == BinaryImage::Arch::AArch64)
     return decodeA64(image, addr);
@@ -266,6 +445,10 @@ Insn Disassembler::decode(const BinaryImage &image, uint64_t addr) const {
 #ifdef KRAFTWERK_HAVE_ARM
   if (image.arch() == BinaryImage::Arch::ARM)
     return decodeArm(image, addr);
+#endif
+#ifdef KRAFTWERK_HAVE_RISCV
+  if (BinaryImage::isRiscv(image.arch()))
+    return decodeRv(image, addr);
 #endif
   Insn out;
   out.addr = addr;
@@ -722,8 +905,42 @@ struct TagDetector {
       observeArm(in, mn, text, rest);
     else if (arch == BinaryImage::Arch::BPF)
       observeBpf(in, mn, text, rest);
+    else if (BinaryImage::isRiscv(arch))
+      observeRv(in, mn, rest);
     else
       observeX86(in, mn, text, rest);
+  }
+
+  /// RISC-V: references come complete from the decoder (auipc/lui pairs,
+  /// gp-relative operands).
+  void observeRv(const Insn &in, llvm::StringRef mn, llvm::StringRef rest) {
+    if (mn == "ecall")
+      hasSyscall = true;
+    else if (mn.starts_with("aes64") || mn.starts_with("sha256") ||
+             mn.starts_with("sha512") || mn.starts_with("sm4") ||
+             mn.starts_with("sm3"))
+      hwCrypto = true;
+    else if (mn == "rdcycle" || mn == "rdtime" || mn == "rdinstret" ||
+             (mn == "csrr" && (rest.ends_with("cycle") || rest.ends_with("time"))))
+      hasAntiDbg = true;
+    if (mn == "xor" || mn == "xori" || mn == "c.xor") {
+      ++xors;
+      ++bitwiseOps;
+      hasByteXor = true;
+    } else if (mn == "and" || mn == "andi" || mn == "c.and" || mn == "c.andi") {
+      ++ands;
+      ++bitwiseOps;
+      if (rest.ends_with("0xff") || rest.ends_with("255"))
+        hasByteMaskOr256 = true;
+    } else if (mn == "or" || mn == "ori" || mn == "c.or") {
+      ++bitwiseOps;
+    }
+    for (std::optional<uint64_t> r : {in.memRef, in.absRef})
+      if (r && !image.bytesAt(*r).empty()) {
+        noteDataRef(*r);
+        if (auto imp = image.importAt(*r))
+          noteCalleeSymbol(*imp);
+      }
   }
 
   void observeBpf(const Insn &in, llvm::StringRef mn, llvm::StringRef text,
