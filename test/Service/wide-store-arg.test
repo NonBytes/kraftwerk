@@ -1,0 +1,9 @@
+# Regression: the C view of a function that stores a constant wider than
+# 64 bits through its first argument crashed (markThisClass read it with
+# getZExtValue). Found lifting every function of a Windows system DLL.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=x86_64-pc-windows-msvc -c %S/../Inputs/wide-store-arg.s -o %t/x.obj
+# RUN: lld-link /nologo /entry:mainCRTStartup /subsystem:console /nodefaultlib %t/x.obj /out:%t/x.exe
+# RUN: kraftwerk-server %t/x.exe --project-dir=%t --tool=lift --tool-args='{"addr":"0x140001000","view":"c"}' | FileCheck %s
+# CHECK: void sub_140001000(uint64_t rcx) {
+# CHECK-NEXT: *(unsigned __int128 *)rcx = ((unsigned __int128)0xf222222222222222 << 64 | 0x1111111111111111);

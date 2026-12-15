@@ -3821,7 +3821,10 @@ std::string markThisClass(
       for (llvm::User *w : ip->users())
         if (auto *st = llvm::dyn_cast<llvm::StoreInst>(w);
             st && st->getPointerOperand() == ip)
-          if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(st->getValueOperand()))
+          // A vftable pointer is pointer-sized; a wider constant (an SSE
+          // store of 16 bytes) is not one.
+          if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(st->getValueOperand());
+              k && k->getBitWidth() <= 64)
             stored.push_back(k->getZExtValue());
   auto c = thisClass(entry, stored);
   if (!c)
