@@ -206,3 +206,22 @@ Once Phase 1 & 2 are working:
 - [x] Phase 3 data & Model B training: **22-library / 76-version** multi-version OSS corpus (`curl`, `openssl`, `sqlite`, `wolfssl`, `libxml2`, `brotli`, `libuv`, `lua`, `libyaml`, `zlib`, `libpng`, `libwebp`, `libjpeg-turbo`, `libexpat`, `libarchive`, `freetype`, `c-ares`, `cjson`, `lz4`, `nghttp2`, `pcre2`, `xz`), Model B (`Qwen3-Embedding-0.6B` LoRA -> 610 MB `Q8_0` GGUF, Recall@1 `33.8% -> 58.4%`, MRR `0.427 -> 0.677`), and 84.2 MB `oss-index.db` with 61,528 signatures (35,819 version-discriminating) and 1024-d `int8` semantic vectors (published at `pgarba/kraftwerk-re-oss-embed-0.6b-v1-gguf`)
 - [x] Model A v2 comparison: `NVIDIA-Nemotron-3.5-Bolt-E4B` 2,000-step run & head-to-head benchmark vs `Qwen3-8B` v1 (`Qwen3-8B` kept as primary all-rounder at `pgarba/kraftwerk-re-qwen3-8b-v1-gguf`; `Bolt-E4B` published as a fast batch-naming companion at `pgarba/kraftwerk-re-bolt-e4b-v1-gguf`)
 - [x] Kraftwerk Studio Local AI & OSS/CVE UI: managed `llama-server` lifecycle (`ModelManager.h/.cpp`, `/api/models/*`, GPU auto-detection, one-click Hugging Face downloads), toolbar **Models…** 3-tab manager, 1-click **Name (AI)** in `OutputPane`, and **OSS Libraries** scanner + stripped **CVE Check** integration in `CvePane` (`test/Service/models-api.test`)
+
+---
+
+## 5. Model A v2 Roadmap (Planned — Fixing Win64 Local Variable Naming)
+
+During real-world testing of `Qwen3-8B v1` on stripped Windows PE binaries, we observed that Windows public PDBs in `v1-dataset` introduced a training-data shortcut: because Microsoft public PDBs strip all local variables (leaving only `rcx -> this` on C++ methods), training those rows under `kNamingVariablesPrompt` caused Model A v1 to emit `"Implements Foo::Bar."` + `"variables": {"rcx": "this"}` on Win64 functions and skip `t1..tN`/`ret`/`local_*` locals.
+
+For **Model A v2**, fix the dataset & training mixture as follows:
+
+1. **Strict separation of public-PDB rows (`scripts/re-model/build_dataset.py` & `make_v1_mix.py`):**
+   - Never train rows where `has_locals == false` (or where `variables` only maps `rcx -> this`) with `kNamingVariablesPrompt`. Train public-PDB rows strictly on the function-only prompt (`kNamingPrompt`), so `kNamingVariablesPrompt` ONLY ever sees functions with real parameter and local variable names.
+2. **Win64 ABI training data with full local variables:**
+   - Cross-compile the OSS C/C++ corpus for Win64 ABI (`clang --target=x86_64-windows-gnu -O2 -g` / MinGW or MSVC `/Zi` private PDBs) so the model learns Win64 register parameters (`rcx, rdx, r8, r9`, `xmm0..3`) alongside full local variable names (`t1..tN`, `ret`, `local_*`).
+   - Optionally add Win64 register-remapping augmentation (`rdi->rcx`, `rsi->rdx`, `rdx->r8`, `rcx->r9`) on SysV DWARF functions during dataset construction.
+3. **Richer comments & variable coverage:**
+   - Replace repetitive `"Implements Class::Method."` synthetic comments on PDB rows with either concise behavioral summaries or omit boilerplate comment supervision where no behavioral description exists.
+   - Add an explicit **Win64 local-variable F1 / non-`this` recall** metric to `scripts/re-model/eval.py` so v2 is gated on real local variable naming quality on Windows binaries.
+4. **DFlash drafter adaptation (optional speed boost):**
+   - Fine-tune the 5-layer `DFlash` drafter on hidden states of `Model A v2` to raise speculative acceptance from ~35–45% toward 70%+ (targeting 250–350+ t/s on RX 7900 XTX).

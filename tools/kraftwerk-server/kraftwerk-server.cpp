@@ -2075,7 +2075,7 @@ struct NamingOptions {
   bool variables = true;     // also name parameters and locals (pseudo C)
   unsigned maxFunctions = 0; // 0: all
   unsigned parallel = 1;     // concurrent LLM requests
-  unsigned maxCodeChars = 7000;
+  unsigned maxCodeChars = 12000;
   double minConfidence = 0.0;
   bool onlyObfuscated = true; // DEX: only names that look obfuscated
   /// Native: name only these functions (Studio: the one in the pseudo C
@@ -2206,6 +2206,84 @@ const char *kNamingVariablesPrompt =
     "the function, no C keywords. Parameters are named after their "
     "registers (rdi, rsi, x0, x1, ...); temporaries are t1, t2, ...; leave "
     "out the ones you cannot tell.";
+
+/// Dedicated second-pass variable naming prompt used when the primary naming
+/// reply leaves local variables unnamed (e.g. Windows public-PDB trained models
+/// that only emit `rcx -> this` under the combined function+variables schema).
+const char *kNamingVariablesOnlyPrompt =
+    "You rename local variables and parameters in decompiled pseudo C for a "
+    "reverse engineer. Reply with ONLY a JSON object mapping current variable "
+    "names to descriptive snake_case C identifiers, e.g.:\n"
+    "{\"ret\": \"hr\", \"t6\": \"status\", \"rdx\": \"out_ptr\", \"local_18\": \"buf_len\"}\n"
+    "Rules:\n"
+    "- Only rename variables listed in \"Variables to name\" whose role is "
+    "clear from calls, bitmasks, comparisons, or data flow.\n"
+    "- Use short, unique snake_case C identifiers (no C keywords).\n"
+    "- Omit variables whose purpose is genuinely unclear.";
+
+/// Compacts oversized leading variable-declaration lines (`uint16_t t1, ..., t494;`)
+/// before truncating pseudo C to `maxChars`, so the model always sees the
+/// function body instead of thousands of characters of temporary declarations.
+static std::string compactPseudoCForPrompt(const std::string &code, size_t maxChars) {
+  if (code.size() <= maxChars)
+    return code;
+  std::string out;
+  out.reserve(std::min(code.size(), maxChars + 64));
+  llvm::StringRef rest(code);
+  bool inDeclBlock = false;
+  bool seenHeader = false;
+  while (!rest.empty()) {
+    auto [line, next] = rest.split('\n');
+    rest = next;
+    llvm::StringRef trimmed = line.trim();
+    if (!seenHeader && trimmed.ends_with("{")) {
+      seenHeader = true;
+      inDeclBlock = true;
+      out += line.str() + "\n";
+      continue;
+    }
+    if (inDeclBlock) {
+      bool looksLikeLongDecl =
+          line.size() > 200 && trimmed.ends_with(";") &&
+          !trimmed.contains('=') && !trimmed.contains('(') &&
+          trimmed.contains(',');
+      if (looksLikeLongDecl) {
+        out += "    /* " + trimmed.take_front(40).str() + "... (declarations compacted) */\n";
+        continue;
+      }
+      if (!trimmed.empty() && (trimmed.contains('=') || trimmed.contains('(') ||
+                               trimmed.starts_with("if") || trimmed.starts_with("for") ||
+                               trimmed.starts_with("while") || trimmed.starts_with("return") ||
+                               trimmed.starts_with("switch") || trimmed.starts_with("goto"))) {
+        inDeclBlock = false;
+      }
+    }
+    out += line.str() + "\n";
+    if (out.size() >= maxChars)
+      break;
+  }
+  if (out.size() > maxChars)
+    out = out.substr(0, maxChars) + "\n... (cut)";
+  return out;
+}
+
+/// True when `v` is an auto-generated placeholder variable name worth asking
+/// the dedicated variable-naming pass to rename.
+static bool isGenericVarName(llvm::StringRef v) {
+  if (v == "ret" || v == "rcx" || v == "rdx" || v == "r8" || v == "r9" ||
+      v == "rdi" || v == "rsi" || v == "r10" || v == "r11")
+    return true;
+  if (v.starts_with("ret_") || v.starts_with("local_") || v.starts_with("arg"))
+    return true;
+  if (v.size() >= 2 && (v[0] == 't' || v[0] == 'x' || v[0] == 'a' || v[0] == 'i' || v[0] == 'p')) {
+    bool allDigits = true;
+    for (size_t k = 1; k < v.size(); ++k)
+      allDigits &= std::isdigit(static_cast<unsigned char>(v[k])) != 0;
+    if (allDigits)
+      return true;
+  }
+  return false;
+}
 
 void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
                NamingOptions no) {
@@ -2380,7 +2458,9 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
       for (const Insn &in : dis.linear(*img, a, 120))
         code += in.text + "\n";
     }
-    if (code.size() > no.maxCodeChars)
+    if (namingVars)
+      code = compactPseudoCForPrompt(code, no.maxCodeChars);
+    else if (code.size() > no.maxCodeChars)
       code = code.substr(0, no.maxCodeChars) + "\n... (cut)";
     // Strings and imports it references.
     std::set<std::string> strs, imps;
@@ -2468,25 +2548,71 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
     // Variables: checked like the rename_variables tool; the user's own
     // names stay.
     unsigned varsNamed = 0;
-    if (namingVars)
-      if (const json::Object *vo = obj->getObject("variables")) {
-        auto keys = stableVarKeys(r.pseudoC.text, r.pseudoC.lineAddrs);
-        std::map<std::string, std::string> cur = resolveVarNames(s->varNames(a), keys);
+    unsigned nonThisNamed = 0;
+    if (namingVars) {
+      auto keys = stableVarKeys(r.pseudoC.text, r.pseudoC.lineAddrs);
+      std::map<std::string, std::string> cur = resolveVarNames(s->varNames(a), keys);
+      auto applyVarMap = [&](const json::Object &vo) {
         std::map<std::string, std::string> inverse;
         for (const auto &[k, v] : cur)
           inverse[v] = k;
         std::vector<std::pair<std::string, std::string>> request;
-        for (const auto &[k, v] : *vo)
-          if (auto nv = v.getAsString())
-            if (!inverse.count(k.str())) // named by the user: keep
-              request.push_back({k.str(), sanitizeName(*nv)});
+        for (const auto &[k, v] : vo)
+          if (auto nv = v.getAsString()) {
+            std::string clean = sanitizeName(*nv);
+            if (!clean.empty() && clean != k.str() && !inverse.count(k.str()))
+              request.push_back({k.str(), clean});
+          }
+        if (request.empty())
+          return;
         std::string done, errors;
         for (const auto &[pk, pn] : planVarRenames(r.pseudoC.text, cur, request, done, errors))
           if (!cur.count(pk)) {
             s->setVarName(a, storedVarKey(pk, keys), pn);
+            cur[pk] = pn;
             ++varsNamed;
+            if (pn != "this")
+              ++nonThisNamed;
           }
+      };
+      if (const json::Object *vo = obj->getObject("variables"))
+        applyVarMap(*vo);
+
+      // Dedicated second pass when the first call named 0 non-`this` variables
+      // despite multiple unnamed generic locals/params visible in the body.
+      if (nonThisNamed == 0 && !job->cancel) {
+        std::vector<std::string> candidates;
+        for (const std::string &v : pseudoVariables(r.pseudoC.text)) {
+          if (cur.count(v) || !isGenericVarName(v))
+            continue;
+          if (code.find(v) == std::string::npos)
+            continue;
+          candidates.push_back(v);
+          if (candidates.size() >= 24)
+            break;
+        }
+        if (candidates.size() >= 2) {
+          std::string updatedCode = applyVarNames(code, cur);
+          std::string vuser = "Function " + n + " at " + hex(a) + "\nVariables to name:";
+          for (const std::string &cv : candidates)
+            vuser += " " + cv;
+          vuser += "\n\nCode:\n" + updatedCode;
+          json::Array vmsgs{
+              json::Object{{"role", "system"}, {"content", kNamingVariablesOnlyPrompt}},
+              json::Object{{"role", "user"}, {"content", vuser}},
+          };
+          std::string verr;
+          if (auto vreply = complete(cfg, vmsgs, verr, useJsonMode)) {
+            if (auto vobj = extractJson(*vreply)) {
+              if (const json::Object *nested = vobj->getObject("variables"))
+                applyVarMap(*nested);
+              else
+                applyVarMap(*vobj);
+            }
+          }
+        }
       }
+    }
     if (!keepName)
       ++job->renamed;
     job->variables += varsNamed;
