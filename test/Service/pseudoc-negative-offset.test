@@ -1,0 +1,26 @@
+# Negative byte offsets from rsp (`*(uint8_t *)(rsp - 0x30)`) must NOT be
+# misidentified by PseudoC::TableElement as `g_ffffffffffffffd0[rsp]`.
+#
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: printf '%%s\n' \
+# RUN:   '.text' \
+# RUN:   '.globl callee, caller' \
+# RUN:   'callee:' \
+# RUN:   '  movzbl 0x20(%rsp), %eax' \
+# RUN:   '  ret' \
+# RUN:   'caller:' \
+# RUN:   '  sub $0x58, %rsp' \
+# RUN:   '  movzbl 0x80(%rsp), %eax' \
+# RUN:   '  movb %al, 0x20(%rsp)' \
+# RUN:   '  movzbl 0x88(%rsp), %eax' \
+# RUN:   '  movb %al, 0x28(%rsp)' \
+# RUN:   '  call callee' \
+# RUN:   '  add $0x58, %rsp' \
+# RUN:   '  ret' \
+# RUN:   > %t/neg.s
+# RUN: clang -target x86_64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-e,caller %t/neg.s -o %t/neg
+# RUN: kraftwerk-server %t/neg --tool=lift --tool-args='{"addr":"caller","view":"c","abi":"win64"}' | FileCheck %s
+#
+# CHECK-NOT: g_ffffffffffffff
+# CHECK: *(uint8_t *)(rsp - 0x38)
+# CHECK: *(uint8_t *)(rsp - 0x30)

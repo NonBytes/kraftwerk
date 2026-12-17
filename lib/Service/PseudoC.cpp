@@ -1263,8 +1263,21 @@ class Printer {
     auto *bc = llvm::dyn_cast<llvm::ConstantInt>(base);
     if (!bc || bc->getBitWidth() > 64 || bc->getZExtValue() < 0x100 || llvm::isa<llvm::Constant>(off))
       return std::nullopt;
+    // Negative displacements like `rsp - 0x30` (0xffffffffffffffd0) are offsets
+    // from a pointer, never global table base addresses.
+    int64_t sbase = bc->getSExtValue();
+    if (sbase < 0 && sbase >= -0x10000000LL)
+      return std::nullopt;
     if (auto *z = llvm::dyn_cast<llvm::ZExtInst>(off))
       off = z->getOperand(0);
+    // Stack pointers and known pointer values are bases, not table indices.
+    if (off->hasName()) {
+      llvm::StringRef on = off->getName();
+      if (on == "rsp" || on == "esp" || on == "sp" || on == "stack")
+        return std::nullopt;
+    }
+    if (pointer_vars.count(off))
+      return std::nullopt;
     auto constOp = [](const llvm::BinaryOperator *o) -> std::optional<uint64_t> {
       auto *kc = o ? llvm::dyn_cast<llvm::ConstantInt>(o->getOperand(1)) : nullptr;
       if (!kc || kc->getBitWidth() > 64)
