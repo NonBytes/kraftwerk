@@ -368,6 +368,8 @@ kraftwerk-lift app --func=main --resolve --mba --abi=win64 --emit=llvm
 kraftwerk-lift ebpf.o --func=xdp_counter --abi=ebpf --emit=llvm
 kraftwerk-lift libfoo.so --func=foo --abi=lp64d -O       # RISC-V (RV64, RV32: ilp32d; RVV 1.0)
 kraftwerk-lift --hex "48 8d 04 37 c3" --abi=sysv         # raw bytes
+kraftwerk-lift dump.exe --func=0x140001000 --snapshot --resolve --abi=win64 --emit=llvm
+                                                         # a dumped process: keys and jump bases from its memory
 kraftwerk-lift app --survey --resolve                    # what does not lift yet
 kraftwerk-dex --emit=smali|jir|jni|llvm app.apk          # other DEX views
 kraftwerk-java --emit=bytecode|jir|jni|llvm app.jar      # other Java views
@@ -404,6 +406,20 @@ serves the UI; nothing leaves your machine.
   back/forward.
 - Native binaries (ELF, PE, Mach-O, Windows COFF `.lib` archives and minidumps
   `.dmp`) with C++ RTTI/vtable resolution and demangled callee names.
+- Memory snapshots: PE dumps in memory layout and Windows minidumps open as
+  the process's state, or a **Memory dump…** is attached to the opened
+  binary; with the snapshot switch on, loads the function does not write
+  read the dumped bytes (protected code keeps keys and jump bases there);
+  in a minidump, thread-local reads go through a dumped thread's TEB.
+- Dynamic API resolution in the pseudo C: `GetProcAddress` / `dlsym`
+  results are named `F_<Symbol>` and typed with the function's prototype,
+  `LoadLibrary` / `dlopen` handles are named after their module
+  (`hMod_xgameruntime`), and the
+  resolved global slots are kept for the whole binary. Control Flow Guard
+  dispatch thunks lift as plain indirect calls.
+- PDB downloads from Microsoft's public symbol server, only when you ask
+  (the debug info dialog says what is sent; cached in
+  `~/.cache/kraftwerk/debug`, `--symbol-server=none` turns it off).
 - Output tabs for pseudo C, `mach`, LLVM IR, optimized LLVM IR, recompiled
   assembly and diagnostics, synced to the listing.
 - Lift options in the toolbar: ABI (including `ebpf`), resolve, MBA,
@@ -414,6 +430,8 @@ serves the UI; nothing leaves your machine.
   Linux, `~/Library/Application Support/kraftwerk/projects` on macOS,
   `%LOCALAPPDATA%\kraftwerk\projects` on Windows; `--project-dir=DIR` or
   `beside` for `BINARY.kraftwerk.db` next to the binary).
+- A file and folder browser for opening binaries, memory dumps and models,
+  and a **Settings** dialog for themes (including LCARS), fonts and sizes.
 - .NET / CIL assemblies (`.dll`, `.exe`, single-file bundles, Portable PDBs)
   with types/methods, IL, `clr` IR, pseudo-C# views and deobfuscation.
 - ML model files (`.pt`, `.pth`, `.ckpt`, `.gguf`, `.safetensors`, `.onnx`,
@@ -484,7 +502,7 @@ it is GPL-2.0-only.
 cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DMLIR_DIR=deps/llvm-install/lib/cmake/mlir \
   -DKRAFTWERK_SIMBA_DIR=deps/simba
-ninja -C build && ninja -C build check-kraftwerk
+ninja -C build && ninja -C build check-kraftwerk   # tests whose tools are missing (.NET SDK, qemu, NDK, …) are unsupported
 
 # Check a lift against Unicorn on random inputs
 build/bin/kraftwerk-difftest app --abi=sysv --resolve --func=foo:ptr,small
@@ -522,6 +540,11 @@ that is not devirtualized, with the reason) instead of being guessed.
 - [`docs/dex-design.md`](docs/dex-design.md): the Android DEX front end
 - [`docs/js-design.md`](docs/js-design.md): the JavaScript front end and deobfuscator
 - [`docs/wasm-design.md`](docs/wasm-design.md): the WebAssembly front end and deobfuscator
+- [`docs/riscv-plan.md`](docs/riscv-plan.md): the RISC-V front end (RV64GC, RV32, RVV 1.0)
+- [`docs/debuginfo-design.md`](docs/debuginfo-design.md): PDB and DWARF debug info
+- [`docs/ml-models-design.md`](docs/ml-models-design.md): ML model file safety checks
+- [`docs/re-model-plan.md`](docs/re-model-plan.md): the local RE models and the OSS index
+- [`docs/lean-verification.md`](docs/lean-verification.md): Lean proofs of deobfuscation steps
 - [`docs/webui.md`](docs/webui.md): Kraftwerk Studio
 - [`docs/security.md`](docs/security.md): security review (hostile
   binaries, the local server, the agent)
