@@ -5,6 +5,7 @@
 import { useEffect, useState } from 'react';
 import { api, type ModelsConfig, type ModelsStatus } from '../api';
 import { Modal } from './Dialogs';
+import { PathPickerModal } from './PathPicker';
 import { refreshModelsStatus, setState, useStore } from '../store';
 
 type Tab = 'llm' | 'embed' | 'presets';
@@ -27,6 +28,14 @@ export function ModelsDialog() {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const [showLog, setShowLog] = useState(false);
+  const [picker, setPicker] = useState<null | {
+    title: string;
+    mode: 'file' | 'dir';
+    initialPath?: string;
+    ext?: string;
+    field: keyof ModelsConfig;
+    autoSave?: 'probe' | 'save';
+  }>(null);
 
   const load = async (refreshGpus = false, syncCfg = false) => {
     try {
@@ -60,15 +69,17 @@ export function ModelsDialog() {
   const patchCfg = (p: Partial<ModelsConfig>) =>
     setCfg((prev) => (prev ? { ...prev, ...p } : prev));
 
-  const saveConfig = async () => {
-    if (!cfg) return;
+  const saveConfig = async (overrideCfg?: ModelsConfig, refreshGpus = false) => {
+    const target = overrideCfg ?? cfg;
+    if (!target) return;
     setBusy(true);
     setErr('');
     try {
-      const s = await api.setModelsConfig(cfg);
+      const s = await api.setModelsConfig(target);
       setSt(s);
       setCfg(s.config);
       setState({ modelsStatus: s });
+      if (refreshGpus) await load(true, false);
     } catch (e: any) {
       setErr(String(e.message ?? e));
     } finally {
@@ -213,13 +224,26 @@ export function ModelsDialog() {
                   placeholder={st.llamaServerBinResolved || 'path to llama-server (or add to PATH)'}
                   onChange={(e) => patchCfg({ llamaServerBin: e.target.value })}
                 />
-                <button className="btn small" disabled={busy} onClick={() => void saveConfig().then(() => load(true, false))}>
+                <button
+                  className="btn small"
+                  disabled={busy}
+                  onClick={() => setPicker({
+                    title: 'Select llama-server executable',
+                    mode: 'file',
+                    initialPath: cfg.llamaServerBin || st.llamaServerBinResolved || '',
+                    field: 'llamaServerBin',
+                    autoSave: 'probe',
+                  })}
+                >
+                  Browse…
+                </button>
+                <button className="btn small" disabled={busy} onClick={() => void saveConfig(undefined, true)}>
                   Probe
                 </button>
               </div>
               {!st.llamaServerFound && (
                 <div className="warn" style={{ marginTop: 4 }}>
-                  <code>llama-server</code> not found on PATH. Enter its full path above to launch models from Studio.
+                  <code>llama-server</code> not found on PATH. Enter or browse to its full path above to launch models from Studio.
                 </div>
               )}
               <div className="row">
@@ -229,6 +253,19 @@ export function ModelsDialog() {
                   value={cfg.modelsDir}
                   onChange={(e) => patchCfg({ modelsDir: e.target.value })}
                 />
+                <button
+                  className="btn small"
+                  disabled={busy}
+                  onClick={() => setPicker({
+                    title: 'Select models folder',
+                    mode: 'dir',
+                    initialPath: cfg.modelsDir,
+                    field: 'modelsDir',
+                    autoSave: 'save',
+                  })}
+                >
+                  Browse…
+                </button>
                 <button className="btn small" disabled={busy} onClick={() => void saveConfig()}>Scan</button>
               </div>
               <div className="row">
@@ -261,6 +298,19 @@ export function ModelsDialog() {
                   placeholder="select or paste path to .gguf"
                   onChange={(e) => patchCfg({ llmModel: e.target.value })}
                 />
+                <button
+                  className="btn small"
+                  disabled={busy}
+                  onClick={() => setPicker({
+                    title: 'Select Model A (.gguf)',
+                    mode: 'file',
+                    initialPath: cfg.llmModel || cfg.modelsDir,
+                    ext: '.gguf',
+                    field: 'llmModel',
+                  })}
+                >
+                  Browse…
+                </button>
               </div>
               <div className="row">
                 <label>Draft GGUF</label>
@@ -271,6 +321,19 @@ export function ModelsDialog() {
                   placeholder="optional DFlash drafter .gguf (blank = off)"
                   onChange={(e) => patchCfg({ llmDraft: e.target.value })}
                 />
+                <button
+                  className="btn small"
+                  disabled={busy}
+                  onClick={() => setPicker({
+                    title: 'Select DFlash drafter (.gguf)',
+                    mode: 'file',
+                    initialPath: cfg.llmDraft || cfg.llmModel || cfg.modelsDir,
+                    ext: '.gguf',
+                    field: 'llmDraft',
+                  })}
+                >
+                  Browse…
+                </button>
               </div>
               <datalist id="kw-gguf-files">
                 {st.localFiles.map((f) => (
@@ -332,6 +395,20 @@ export function ModelsDialog() {
                   placeholder="~/.cache/kraftwerk/oss-index.db"
                   onChange={(e) => patchCfg({ ossIndexPath: e.target.value })}
                 />
+                <button
+                  className="btn small"
+                  disabled={busy}
+                  onClick={() => setPicker({
+                    title: 'Select oss-index.db',
+                    mode: 'file',
+                    initialPath: cfg.ossIndexPath || '~/.cache/kraftwerk',
+                    ext: '.db,.sqlite,.sqlite3',
+                    field: 'ossIndexPath',
+                    autoSave: 'save',
+                  })}
+                >
+                  Browse…
+                </button>
                 <button className="btn small" disabled={busy} onClick={() => void saveConfig()}>Check</button>
               </div>
               <div className="hint" style={{ marginBottom: 8 }}>
@@ -356,6 +433,19 @@ export function ModelsDialog() {
                   placeholder="kraftwerk-re-oss-embed-0.6b-v1-q8_0.gguf"
                   onChange={(e) => patchCfg({ embedModel: e.target.value })}
                 />
+                <button
+                  className="btn small"
+                  disabled={busy}
+                  onClick={() => setPicker({
+                    title: 'Select Model B encoder (.gguf)',
+                    mode: 'file',
+                    initialPath: cfg.embedModel || cfg.modelsDir,
+                    ext: '.gguf',
+                    field: 'embedModel',
+                  })}
+                >
+                  Browse…
+                </button>
               </div>
               <div className="row">
                 <label>Embed port</label>
@@ -452,6 +542,24 @@ export function ModelsDialog() {
         )}
         <button className="btn primary" onClick={() => { void refreshModelsStatus(); close(); }}>Close</button>
       </div>
+      {picker && cfg && (
+        <PathPickerModal
+          title={picker.title}
+          mode={picker.mode}
+          initialPath={picker.initialPath}
+          ext={picker.ext}
+          extraRoots={cfg.modelsDir ? [{ label: 'Models folder', path: cfg.modelsDir }] : undefined}
+          onClose={() => setPicker(null)}
+          onSelect={(chosen) => {
+            const p = picker;
+            setPicker(null);
+            const next: ModelsConfig = { ...cfg, [p.field]: chosen };
+            setCfg(next);
+            if (p.autoSave === 'probe') void saveConfig(next, true);
+            else if (p.autoSave === 'save') void saveConfig(next, false);
+          }}
+        />
+      )}
     </Modal>
   );
 }

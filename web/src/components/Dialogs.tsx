@@ -4,6 +4,7 @@ import { SetTypeDialog, UserTypesDialog } from './TypeDialogs';
 import { DebugInfoDialog } from './DebugInfoDialog';
 import { DiscoverDialog } from './DiscoverDialog';
 import { ModelsDialog } from './ModelsDialog';
+import { PathPickerModal } from './PathPicker';
 import { SettingsDialog } from './SettingsDialog';
 import {
   clearLiftCache, comment, getState, loadSession, goTo, refreshFunctions, rename,
@@ -31,6 +32,7 @@ function OpenDialog() {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const [over, setOver] = useState(false);
+  const [browse, setBrowse] = useState(false);
   const file = useRef<HTMLInputElement>(null);
   const [recent, setRecent] = useState<RecentFile[]>([]);
   useEffect(() => { api.recent().then(setRecent).catch(() => {}); }, []);
@@ -46,8 +48,18 @@ function OpenDialog() {
         <label>Path on disk</label>
         <input type="text" autoFocus value={path} placeholder="/path/to/binary.dll or process.dmp"
                onChange={(e) => setPath(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && path) done(api.open(path)); }} />
+        <button className="btn small" disabled={busy} onClick={() => setBrowse(true)}>Browse…</button>
         <button className="btn primary" disabled={!path || busy} onClick={() => done(api.open(path))}>Open</button>
       </div>
+      {browse && (
+        <PathPickerModal
+          title="Select binary on disk"
+          mode="file"
+          initialPath={path}
+          onClose={() => setBrowse(false)}
+          onSelect={(chosen) => { setBrowse(false); setPath(chosen); }}
+        />
+      )}
       <div className="hint">Names and comments are saved next to the binary as <code>NAME.kraftwerk.json</code>.</div>
       {recent.length > 0 && (
         <div>
@@ -234,6 +246,7 @@ function MemoryDumpDialog() {
   const session = useStore((s) => s.session);
   const md = session?.memoryDump ?? null;
   const [path, setPath] = useState(md && !md.opened ? md.path : '');
+  const [browse, setBrowse] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const run = async (p: string) => {
@@ -259,8 +272,19 @@ function MemoryDumpDialog() {
           <label>Dump file</label>
           <input type="text" autoFocus value={path} placeholder="/path/to/process.dmp"
                  onChange={(e) => setPath(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && path) run(path); }} />
+          <button className="btn small" disabled={busy} onClick={() => setBrowse(true)}>Browse…</button>
           <button className="btn primary" disabled={!path || busy} onClick={() => run(path)}>Attach</button>
         </div>
+      )}
+      {browse && (
+        <PathPickerModal
+          title="Select minidump (.dmp)"
+          mode="file"
+          initialPath={path}
+          ext=".dmp"
+          onClose={() => setBrowse(false)}
+          onSelect={(chosen) => { setBrowse(false); setPath(chosen); }}
+        />
       )}
       {md && (
         <div>

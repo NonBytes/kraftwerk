@@ -11,3 +11,4 @@
 # CHECK: STATUS OK: 1 proj, 9 sigs
 # CHECK: OFFLINE BLOCK OK: {{.*}}KRAFTWERK_OFFLINE
 # CHECK: OSS API OK: minilib 1.4.1 renamed:
+# CHECK: FS LIST OK:

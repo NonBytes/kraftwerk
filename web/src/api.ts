@@ -290,6 +290,21 @@ export interface ModelsStatus {
   presets: ModelPresetInfo[];
   download: ModelDownloadStatus;
 }
+export interface FsEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  size: number;
+  isExec: boolean;
+}
+export interface FsListResult {
+  path: string;
+  parent: string;
+  home: string;
+  cache: string;
+  truncated: boolean;
+  entries: FsEntry[];
+}
 export interface OssLibraryMatch {
   project: string;
   best_version: string;
@@ -533,6 +548,15 @@ export const api = {
   downloadModel: (preset: string) => req<ModelDownloadStatus>('POST', '/api/models/download', { preset }),
   downloadStatus: () => req<ModelDownloadStatus>('GET', '/api/models/download'),
   cancelDownload: () => req<ModelDownloadStatus>('DELETE', '/api/models/download'),
+  fsList: (path?: string, opts?: { dirsOnly?: boolean; ext?: string; showHidden?: boolean }) => {
+    const q = new URLSearchParams();
+    if (path) q.set('path', path);
+    if (opts?.dirsOnly) q.set('dirsOnly', '1');
+    if (opts?.ext) q.set('ext', opts.ext);
+    if (opts?.showHidden) q.set('showHidden', '1');
+    const qs = q.toString();
+    return req<FsListResult>('GET', qs ? `/api/fs/list?${qs}` : '/api/fs/list');
+  },
   ossIdentify: (opts: { index_path?: string; projects?: string; min_score?: number; max_functions?: number; apply_names?: boolean; use_embeddings?: boolean }) =>
     req<OssIdentifyResult>('POST', '/api/oss/identify', opts),
   nameAll: (o: NamingOptions) => req<{ ok: boolean }>('POST', '/api/agent/name-all', o),

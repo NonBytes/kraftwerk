@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 server_bin, binary_path, oss_db, tmp_home = sys.argv[1:5]
@@ -70,6 +71,14 @@ try:
     assert rep["libraries"][0]["version_range"] == "1.4.1", rep
     assert rep["renamed"] >= 1, rep
     print(f"OSS API OK: {rep['libraries'][0]['project']} {rep['libraries'][0]['version_range']} renamed: {rep['renamed']}")
+
+    # Verify /api/fs/list resolves file paths to their parent directory and filters extensions.
+    q = urllib.parse.urlencode({"path": oss_db, "ext": ".db"})
+    with urllib.request.urlopen(base + "/api/fs/list?" + q, timeout=10) as r3:
+        fs_res = json.loads(r3.read().decode())
+    names = [e["name"] for e in fs_res["entries"] if not e["isDir"]]
+    assert os.path.basename(oss_db) in names, fs_res
+    print(f"FS LIST OK: {len(names)} matching files")
 finally:
     proc.terminate()
     try:

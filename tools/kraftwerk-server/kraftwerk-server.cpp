@@ -6054,6 +6054,144 @@ void addRoutes(httplib::Server &svr) {
     sendJson(res, modelMgr.downloadJson());
   });
 
+  svr.Get("/api/fs/list", [](const httplib::Request &req, httplib::Response &res) {
+    using namespace llvm;
+    auto getHome = []() -> std::string {
+      if (const char *h = std::getenv("HOME"); h && *h)
+        return std::string(h);
+#ifdef _WIN32
+      if (const char *h = std::getenv("USERPROFILE"); h && *h)
+        return std::string(h);
+#endif
+      return ".";
+    };
+    std::string home = getHome();
+    SmallString<256> cacheDir(home);
+    sys::path::append(cacheDir, ".cache", "kraftwerk");
+
+    std::string raw = req.get_param_value("path");
+    bool dirsOnly = req.get_param_value("dirsOnly") == "1";
+    bool showHidden = req.get_param_value("showHidden") == "1";
+    std::string extParam = req.get_param_value("ext");
+    std::vector<std::string> exts;
+    if (!extParam.empty()) {
+      StringRef rest(extParam);
+      while (!rest.empty()) {
+        auto [tok, next] = rest.split(',');
+        rest = next;
+        tok = tok.trim();
+        if (!tok.empty())
+          exts.push_back(tok.lower());
+      }
+    }
+
+    SmallString<256> cur;
+    if (raw.empty()) {
+      cur = home;
+    } else if (raw == "~" || StringRef(raw).starts_with("~/") ||
+               StringRef(raw).starts_with("~\\")) {
+      cur = home;
+      if (raw.size() > 2)
+        sys::path::append(cur, raw.substr(2));
+    } else {
+      cur = raw;
+    }
+    sys::fs::make_absolute(cur);
+    sys::path::remove_dots(cur, /*remove_dot_dot=*/true);
+
+    // If the target is a file or does not exist yet, walk up to the nearest
+    // existing parent directory so Browse... opens cleanly near the typed path.
+    if (!sys::fs::is_directory(cur)) {
+      SmallString<256> probe(cur);
+      while (!probe.empty() && !sys::fs::is_directory(probe)) {
+        std::string p = sys::path::parent_path(probe).str();
+        if (p == probe)
+          break;
+        probe = p;
+      }
+      if (sys::fs::is_directory(probe))
+        cur = probe;
+      else
+        cur = home;
+    }
+
+    struct Entry {
+      std::string name;
+      std::string path;
+      bool isDir = false;
+      uint64_t size = 0;
+      bool isExec = false;
+    };
+    std::vector<Entry> items;
+    bool truncated = false;
+    std::error_code ec;
+    for (sys::fs::directory_iterator it(cur, ec), end; !ec && it != end;
+         it.increment(ec)) {
+      StringRef full = it->path();
+      StringRef name = sys::path::filename(full);
+      if (name.empty())
+        continue;
+      if (!showHidden && name.starts_with("."))
+        continue;
+      sys::fs::file_status st;
+      if (sys::fs::status(full, st))
+        continue;
+      bool isDir = sys::fs::is_directory(st);
+      if (dirsOnly && !isDir)
+        continue;
+      if (!isDir && !exts.empty()) {
+        std::string low = name.lower();
+        bool ok = false;
+        for (const std::string &e : exts) {
+          if (StringRef(low).ends_with(e)) {
+            ok = true;
+            break;
+          }
+        }
+        if (!ok)
+          continue;
+      }
+      Entry e;
+      e.name = name.str();
+      e.path = full.str();
+      e.isDir = isDir;
+      e.size = isDir ? 0 : st.getSize();
+      e.isExec = !isDir && sys::fs::can_execute(full);
+      items.push_back(std::move(e));
+      if (items.size() >= 2000) {
+        truncated = true;
+        break;
+      }
+    }
+
+    std::sort(items.begin(), items.end(), [](const Entry &a, const Entry &b) {
+      if (a.isDir != b.isDir)
+        return a.isDir > b.isDir;
+      return StringRef(a.name).compare_insensitive(b.name) < 0;
+    });
+
+    json::Array arr;
+    for (const Entry &e : items) {
+      arr.push_back(json::Object{
+          {"name", e.name},
+          {"path", e.path},
+          {"isDir", e.isDir},
+          {"size", int64_t(e.size)},
+          {"isExec", e.isExec},
+      });
+    }
+
+    StringRef parent = sys::path::parent_path(cur);
+    sendJson(res, json::Object{
+                      {"path", std::string(cur)},
+                      {"parent", parent == cur ? "" : parent.str()},
+                      {"home", home},
+                      {"cache", std::string(cacheDir)},
+                      {"truncated", truncated},
+                      {"entries", std::move(arr)},
+                  });
+  });
+
   svr.Get("/api/agent/tools", [](const httplib::Request &, httplib::Response &res) {
     sendJson(res, state.currentModel() ? modelToolSchemas()
                   : state.currentWasm() ? wasmToolSchemas()
