@@ -186,12 +186,19 @@ export function OutputPane() {
   const cveId = useStore((s) => s.cve?.id ?? 'CVE');
   const dataLinks = useMemo((): DataLinks | undefined => {
     const r = lift?.result;
-    if (!r?.dataLinks && !r?.thisVftable) return undefined;
+    const segs = (session?.segments ?? [])
+      .filter((s) => s.size > 0)
+      .map((s) => {
+        const start = big(s.addr);
+        return { start, end: start + BigInt(s.size), name: s.name };
+      });
+    if (!r?.dataLinks && !r?.thisVftable && segs.length === 0) return undefined;
     return {
-      names: new Map(Object.entries(r.dataLinks ?? {}).map(([k, v]) => [k, big(v)])),
-      vftable: r.thisVftable ? { addr: big(r.thisVftable.addr), ptr: r.thisVftable.ptr } : undefined,
+      names: new Map(Object.entries(r?.dataLinks ?? {}).map(([k, v]) => [k, big(v)])),
+      vftable: r?.thisVftable ? { addr: big(r.thisVftable.addr), ptr: r.thisVftable.ptr } : undefined,
+      segments: segs,
     };
-  }, [lift?.result]);
+  }, [lift?.result, session?.segments]);
   const funcLinks = useMemo(() => {
     const m = new Map<string, bigint>();
     const addName = (raw: string, addr: bigint) => {

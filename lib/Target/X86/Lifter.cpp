@@ -366,6 +366,52 @@ common::FrontEnd::Status X86FrontEnd::lift(common::LiftContext &ctx,
       }
     }
   }
+  // Windows x64 Control Flow Guard & `jmp rax` dispatch thunks:
+  //   call qword ptr [__guard_dispatch_icall_fptr]  ->  call rax
+  //   jmp  qword ptr [__guard_dispatch_icall_fptr]  ->  jmp  rax
+  //   call _guard_dispatch_icall_nop (`ff e0`)      ->  call rax
+  //   call qword ptr [__guard_check_icall_fptr]     ->  nop (preserves regs)
+  if (!mode32 &&
+      (in.insn.mnemonic == ZYDIS_MNEMONIC_CALL ||
+       in.insn.mnemonic == ZYDIS_MNEMONIC_JMP)) {
+    bool dispatchRax = false;
+    bool checkNop = false;
+    if (in.ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY && in.ops[0].size == 64 &&
+        in.ops[0].mem.base == ZYDIS_REGISTER_RIP &&
+        in.ops[0].mem.index == ZYDIS_REGISTER_NONE &&
+        in.ops[0].mem.disp.has_displacement) {
+      uint64_t slot = in.next() + uint64_t(in.ops[0].mem.disp.value);
+      if (img->isGuardDispatchSlot(slot))
+        dispatchRax = true;
+      else if (in.insn.mnemonic == ZYDIS_MNEMONIC_CALL &&
+               img->isGuardCheckSlot(slot))
+        checkNop = true;
+    } else if (in.ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+               in.ops[0].imm.is_relative) {
+      uint64_t t = in.next() + in.ops[0].imm.value.u;
+      if (img->isExecutable(t)) {
+        ArrayRef<uint8_t> tb = img->bytesAt(t);
+        if (tb.size() >= 2 && tb[0] == 0xFF && tb[1] == 0xE0)
+          dispatchRax = true;
+      }
+    }
+    if (dispatchRax || checkNop) {
+      if (dispatchRax) {
+        if (in.insn.mnemonic == ZYDIS_MNEMONIC_CALL)
+          sb.call(sb.gpr(Reg::RAX));
+        else
+          sb.jump(sb.gpr(Reg::RAX));
+      }
+      if (failed(sb.finish())) {
+        err = sb.error();
+        return Status::Failed;
+      }
+      term = sb.terminator();
+      auto out = state.flatten();
+      flat.assign(out.begin(), out.end());
+      return Status::Ok;
+    }
+  }
   if (in.insn.mnemonic == ZYDIS_MNEMONIC_STD && isDeadStd(in.next())) {
     if (failed(sb.finish())) {
       err = sb.error();

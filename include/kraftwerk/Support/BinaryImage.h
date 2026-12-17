@@ -127,6 +127,13 @@ public:
   /// ARM mapping symbols in address order: 't' (Thumb), 'a' (ARM), 'd'
   /// (data) from each address on.
   const std::map<uint64_t, char> &armMapping() const { return mapping; }
+  /// Windows x64 Control Flow Guard / indirect-call dispatch pointer slot
+  /// (`__guard_dispatch_icall_fptr` in PE Load Config, or a 64-bit pointer slot
+  /// targeting a `jmp rax` (`ff e0`) dispatch thunk).
+  bool isGuardDispatchSlot(uint64_t slot) const;
+  /// Windows Control Flow Guard check pointer slot (`__guard_check_icall_fptr`).
+  bool isGuardCheckSlot(uint64_t slot) const;
+
   const std::vector<Segment> &segments() const { return segs; }
 
   /// Bytes from `addr` to the end of its segment, or empty if unmapped.
@@ -314,6 +321,7 @@ private:
   std::vector<uint8_t> peHeaders;
   uint32_t peExceptionRVA = 0;
   uint32_t peExceptionSize = 0;
+  uint64_t peGuardCheck = 0, peGuardDispatch = 0; // load config: GuardCFCheckFunction/Dispatch (VA)
   uint64_t peGuardTable = 0, peGuardCount = 0; // load config: GuardCFFunctionTable (VA), count
   unsigned peGuardStride = 4;                  // RVA + the metadata bytes GuardFlags names
   struct VtableCache {

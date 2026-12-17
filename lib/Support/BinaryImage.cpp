@@ -214,9 +214,16 @@ void BinaryImage::addPEFunctions(BinaryImage &img, const COFFObjectFile &coff) {
       img.byAddr.push_back({base + rva, name.str()});
     img.funcs.push_back(base + rva);
   }
-  // The Control Flow Guard function table (read from memory later).
+  // The Control Flow Guard pointers and function table (read from memory later).
   auto guard = [&](auto *lc) {
-    if (!lc || lc->Size < offsetof(std::remove_pointer_t<decltype(lc)>, GuardFlags) + 4)
+    if (!lc)
+      return;
+    using LC = std::remove_pointer_t<decltype(lc)>;
+    if (lc->Size >= offsetof(LC, GuardCFCheckFunction) + sizeof(lc->GuardCFCheckFunction))
+      img.peGuardCheck = lc->GuardCFCheckFunction;
+    if (lc->Size >= offsetof(LC, GuardCFCheckDispatch) + sizeof(lc->GuardCFCheckDispatch))
+      img.peGuardDispatch = lc->GuardCFCheckDispatch;
+    if (lc->Size < offsetof(LC, GuardFlags) + 4)
       return;
     if (!lc->GuardCFFunctionTable || !lc->GuardCFFunctionCount || lc->GuardCFFunctionCount > 10000000)
       return;
@@ -2466,6 +2473,25 @@ bool BinaryImage::isExecutable(uint64_t addr) const {
     return g && g->executable() && !dumpMem->bytesAt(addr).empty();
   }
   return s && s->executable;
+}
+
+bool BinaryImage::isGuardDispatchSlot(uint64_t slot) const {
+  if (peGuardDispatch && slot == peGuardDispatch)
+    return true;
+  if (archKind != Arch::X86_64 || importAt(slot))
+    return false;
+  llvm::ArrayRef<uint8_t> b = bytesAt(slot);
+  if (b.size() < 8)
+    return false;
+  uint64_t target = llvm::support::endian::read64le(b.data());
+  if (!isExecutable(target))
+    return false;
+  llvm::ArrayRef<uint8_t> tb = bytesAt(target);
+  return tb.size() >= 2 && tb[0] == 0xFF && tb[1] == 0xE0; // jmp rax
+}
+
+bool BinaryImage::isGuardCheckSlot(uint64_t slot) const {
+  return peGuardCheck && slot == peGuardCheck;
 }
 
 llvm::Error BinaryImage::attachMemoryDump(std::shared_ptr<const MiniDump> dump) {

@@ -179,9 +179,31 @@ function nameDecorations(
           }
         }
         if (!isIdStart(ch)) {
-          // Digits that start a number are not an identifier's start.
-          if (ch >= '0' && ch <= '9') while (i < n && isIdChar(t[i])) ++i;
-          else ++i;
+          // Digits that start a number are not an identifier's start, except
+          // hex literals that fall inside a mapped segment of the binary
+          // (e.g. `*(uint64_t *)0x1425f1dc0`), which link to the disassembly.
+          if (ch >= '0' && ch <= '9') {
+            const numStart = i;
+            while (i < n && isIdChar(t[i])) ++i;
+            if (!comment && dataLinks?.segments?.length) {
+              const tok = t.slice(numStart, i);
+              if (/^0[xX][0-9a-fA-F]{4,16}[uUlL]*$/.test(tok)) {
+                try {
+                  const val = BigInt(tok.replace(/[uUlL]+$/, ''));
+                  const seg = dataLinks.segments.find((s) => val >= s.start && val < s.end);
+                  if (seg) {
+                    const h = '0x' + val.toString(16);
+                    b.add(line.from + numStart, line.from + i, Decoration.mark({
+                      class: 'cm-func-link cm-data-link',
+                      attributes: { 'data-data-addr': h, title: `${tok} (${seg.name}) — click to show in the disassembly` },
+                    }));
+                  }
+                } catch { /* ignore */ }
+              }
+            }
+          } else {
+            ++i;
+          }
           continue;
         }
         const start = i;
@@ -252,11 +274,13 @@ function nameDecorations(
   });
 }
 
-/** C++ (RTTI) data links in the C view: named data, and the vtable of the
- *  class `this` points to (this->vftable[i]: its slot i). */
+/** C++ (RTTI) data links in the C view: named data, the vtable of the
+ *  class `this` points to (this->vftable[i]: its slot i), and mapped segments
+ *  so raw hex addresses like `0x1425f1dc0` are clickable. */
 export interface DataLinks {
   names: Map<string, bigint>;
   vftable?: { addr: bigint; ptr: number };
+  segments?: { start: bigint; end: bigint; name: string }[];
 }
 
 export interface CodeViewProps {

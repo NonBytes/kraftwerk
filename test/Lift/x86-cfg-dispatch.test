@@ -1,0 +1,43 @@
+# Windows x64 Control Flow Guard / `jmp rax` dispatch thunk lifting:
+#   call qword ptr [__guard_dispatch_icall_fptr]  ->  call rax
+#   jmp  qword ptr [__guard_dispatch_icall_fptr]  ->  jmp  rax
+# where the pointer slot targets `ff e0` (`jmp rax`).
+#
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: printf '%%s\n' \
+# RUN:   '.text' \
+# RUN:   '.globl real_callee, _guard_dispatch_icall_nop, caller_const, caller_dyn' \
+# RUN:   'real_callee:' \
+# RUN:   '  lea 1(%rcx), %rax' \
+# RUN:   '  ret' \
+# RUN:   '_guard_dispatch_icall_nop:' \
+# RUN:   '  jmp *%rax' \
+# RUN:   'caller_const:' \
+# RUN:   '  sub $0x28, %rsp' \
+# RUN:   '  mov $42, %rcx' \
+# RUN:   '  lea real_callee(%rip), %rax' \
+# RUN:   '  call *__guard_dispatch_icall_fptr(%rip)' \
+# RUN:   '  add $0x28, %rsp' \
+# RUN:   '  ret' \
+# RUN:   'caller_dyn:' \
+# RUN:   '  sub $0x28, %rsp' \
+# RUN:   '  mov %rdx, %rax' \
+# RUN:   '  mov $7, %rcx' \
+# RUN:   '  call *__guard_dispatch_icall_fptr(%rip)' \
+# RUN:   '  add $0x28, %rsp' \
+# RUN:   '  ret' \
+# RUN:   '.data' \
+# RUN:   '__guard_dispatch_icall_fptr:' \
+# RUN:   '  .quad _guard_dispatch_icall_nop' \
+# RUN:   > %t/cfg.s
+# RUN: clang -target x86_64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-e,caller_const %t/cfg.s -o %t/cfg
+#
+# 1. Constant target in rax: resolves straight to `real_callee(0x2a)` instead of calling the fptr slot.
+# RUN: kraftwerk-server %t/cfg --tool=lift --tool-args='{"addr":"caller_const","view":"c","abi":"win64"}' | FileCheck %s --check-prefix=CONST
+# CONST: real_callee(0x2a)
+# CONST-NOT: _guard_dispatch_icall_nop
+#
+# 2. Dynamic target in rdx -> rax: calls `rdx(7)` directly.
+# RUN: kraftwerk-server %t/cfg --tool=lift --tool-args='{"addr":"caller_dyn","view":"c","abi":"win64"}' | FileCheck %s --check-prefix=DYN
+# DYN: (*(uint64_t (*)(uint64_t, uint64_t))rdx)(7, rdx)
+# DYN-NOT: _guard_dispatch_icall_nop
