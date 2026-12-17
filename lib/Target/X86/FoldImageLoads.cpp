@@ -1091,6 +1091,53 @@ static std::optional<APInt> evalConstAddr(Value v, unsigned depth = 0) {
   return std::nullopt;
 }
 
+/// True if `root` is dereferenced as a pointer (address of a load/store,
+/// directly or plus a constant offset, or indirect call/jump target). Folding
+/// a zero-initialized writable global pointer to 0 under snapshot mode would
+/// synthesize a null-pointer dereference (`load ptr null`) and let LLVM turn
+/// the whole function into `unreachable`.
+static bool isDereferencedAsBasePointer(Value root) {
+  SmallVector<Value, 16> work{root};
+  DenseSet<Value> seen{root};
+  unsigned budget = 32;
+  while (!work.empty() && budget--) {
+    Value v = work.pop_back_val();
+    for (OpOperand &u : v.getUses()) {
+      Operation *op = u.getOwner();
+      unsigned idx = u.getOperandNumber();
+      if (auto ld = dyn_cast<mach::LoadOp>(op)) {
+        if (idx == ld.getAddrMutable().getOperandNumber())
+          return true;
+      } else if (auto st = dyn_cast<mach::StoreOp>(op)) {
+        if (idx == st.getAddrMutable().getOperandNumber())
+          return true;
+      } else if (auto call = dyn_cast<mach::CallOp>(op)) {
+        if (idx == call.getTargetMutable().getOperandNumber())
+          return true;
+      } else if (auto jmp = dyn_cast<mach::JumpIndirectOp>(op)) {
+        if (idx == jmp.getTargetMutable().getOperandNumber())
+          return true;
+      } else if (auto add = dyn_cast<arith::AddIOp>(op)) {
+        Value other = idx == 0 ? add.getRhs() : add.getLhs();
+        APInt k;
+        if (matchPattern(other, m_ConstantInt(&k)) &&
+            seen.insert(add.getResult()).second)
+          work.push_back(add.getResult());
+      } else if (auto sub = dyn_cast<arith::SubIOp>(op)) {
+        APInt k;
+        if (idx == 0 && matchPattern(sub.getRhs(), m_ConstantInt(&k)) &&
+            seen.insert(sub.getResult()).second)
+          work.push_back(sub.getResult());
+      } else if (isa<arith::ExtUIOp, arith::ExtSIOp, arith::TruncIOp,
+                     mach::SliceOp>(op)) {
+        if (seen.insert(op->getResult(0)).second)
+          work.push_back(op->getResult(0));
+      }
+    }
+  }
+  return false;
+}
+
 struct FoldImageLoadsPass
     : PassWrapper<FoldImageLoadsPass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FoldImageLoadsPass)
@@ -1137,17 +1184,22 @@ struct FoldImageLoadsPass
           unsigned w = ld.getType().getIntOrFloatBitWidth();
           uint64_t a = addr->getZExtValue();
           ArrayRef<uint8_t> bytes = image.readOnlyBytes(a, w / 8);
+          bool fromWritable = false;
           if (bytes.empty() && image.isSnapshot()) {
             auto [it, ins] = memWriteCache.try_emplace(ld.getMem());
             if (ins)
               it->second = x86::writesOn(ld.getMem());
             bytes = x86::imageBytes(image, &it->second, a, w / 8);
+            fromWritable = !bytes.empty();
           }
           if (bytes.empty())
             continue;
           APInt v(w, 0);
           for (unsigned i = 0; i < w / 8; ++i)
             v.insertBits(APInt(8, bytes[i]), 8 * i);
+          if (fromWritable && w >= 32 && v.isZero() &&
+              isDereferencedAsBasePointer(ld.getResult()))
+            continue;
           OpBuilder b(ld);
           Value c = arith::ConstantOp::create(b, ld.getLoc(), ld.getType(),
                                               b.getIntegerAttr(ld.getType(), v));

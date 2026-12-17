@@ -3,8 +3,11 @@
 # where the caller saves r9 across earlier calls and restores it before the call.
 # RUN: rm -rf %t && mkdir -p %t
 # RUN: printf '%%s\n' \
+# RUN:   '.data' \
+# RUN:   'g_alloc:' \
+# RUN:   '  .quad 0' \
 # RUN:   '.text' \
-# RUN:   '.globl helper, incomplete_callee, caller' \
+# RUN:   '.globl helper, incomplete_callee, caller, caller_snap' \
 # RUN:   'helper:' \
 # RUN:   '  lea (%%rcx, %%rdx), %%rax' \
 # RUN:   '  ret' \
@@ -34,7 +37,11 @@
 # RUN:   '  mov %%rdx, %%rdi' \
 # RUN:   '  mov %%r8, %%rbx' \
 # RUN:   '  mov %%r9, %%rbp' \
-# RUN:   '  call helper' \
+# RUN:   '  mov g_alloc(%%rip), %%rcx' \
+# RUN:   '  lea 2(,%%r8,2), %%rdx' \
+# RUN:   '  xor %%r8d, %%r8d' \
+# RUN:   '  mov (%%rcx), %%rax' \
+# RUN:   '  call *0x50(%%rax)' \
 # RUN:   '  mov %%rax, %%rsi' \
 # RUN:   '  mov %%rbx, %%rcx' \
 # RUN:   '  mov %%rdi, %%rdx' \
@@ -65,8 +72,10 @@
 # RUN:   > %t/inc.s
 # RUN: clang -target x86_64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-e,caller %t/inc.s -o %t/inc
 # RUN: kraftwerk-server %t/inc --tool=lift --tool-args='{"addr":"caller","view":"c","abi":"win64"}' | FileCheck %s
+# RUN: kraftwerk-server %t/inc --tool=lift --tool-args='{"addr":"caller","view":"c","abi":"win64","snapshot":true}' | FileCheck %s
 #
 # CHECK: uint64_t caller(uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9, uint64_t rsp, uint8_t arg5, uint8_t arg6, uint64_t arg7, uint64_t arg8, uint64_t arg9)
+# CHECK-NOT: __builtin_unreachable
 # CHECK-NOT: rsp - 0x
 # CHECK: uint64_t [[A9:t[0-9]+]] = arg9;
 # CHECK: uint64_t [[A8:t[0-9]+]] = arg8;
