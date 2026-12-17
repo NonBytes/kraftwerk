@@ -39,6 +39,7 @@
 #include "mlir/Dialect/LLVMIR/Transforms/Passes.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/IR/Diagnostics.h"
+#include "mlir/IR/Dominance.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
@@ -937,8 +938,9 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
 
   // The summary of a call or tail-call target, if known and trustworthy.
   // Records how the target was treated for the diagnostics.
-  auto calleeSummary = [&](Value target,
-                           StringAttr importAttr) -> std::optional<CallSummary> {
+  auto calleeSummary = [&](Value target, StringAttr importAttr,
+                           bool allowIncomplete = false)
+      -> std::optional<CallSummary> {
     std::optional<CallSummary> s;
     uint64_t key = 0;
     std::string label;
@@ -1077,11 +1079,16 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
                                         : "incomplete callee: " + s->source;
       llvm::errs() << "sig-unknown " << fn.getSymName() << " " << why << "\n";
     }
-    if (s && !s->complete)
+    bool incompleteSummary = s && !s->complete;
+    if (incompleteSummary && !allowIncomplete)
       s.reset();
     if (key || !label.empty()) {
-      std::string how = s ? s->prototype(conv) + " (" + s->source + ")"
-                          : std::string("unknown: all argument registers");
+      std::string how = (s && s->complete)
+                            ? s->prototype(conv) + " (" + s->source + ")"
+                            : incompleteSummary
+                                  ? s->prototype(conv) + " (incomplete: " +
+                                        s->source + ")"
+                                  : std::string("unknown: all argument registers");
       sig.callees[key] = (label.empty() ? "" : label + ": ") + how;
     }
     return s;
@@ -1089,19 +1096,20 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
 
   // Tail calls (jump_indirect to a known function or an import) return
   // what the callee returns.
-  auto tailTarget = [&](mach::JumpIndirectOp j, std::optional<CallSummary> &s) {
+  auto tailTarget = [&](mach::JumpIndirectOp j, std::optional<CallSummary> &s,
+                        bool allowIncomplete = false) {
     Block *pred = j->getBlock()->getSinglePredecessor();
     if (pred && isa<cf::SwitchOp>(pred->getTerminator()))
       return std::string("switch-default");
     if (auto imp = j->getAttrOfType<StringAttr>("kraftwerk.import")) {
-      s = calleeSummary(j.getTarget(), imp);
+      s = calleeSummary(j.getTarget(), imp, allowIncomplete);
       return std::string("tail");
     }
     IntegerAttr k;
     if (matchPattern(j.getTarget(), m_Constant(&k))) {
       uint64_t t = k.getValue().getZExtValue();
       if (isStart(t)) {
-        s = calleeSummary(j.getTarget(), nullptr);
+        s = calleeSummary(j.getTarget(), nullptr, allowIncomplete);
         return std::string("tail");
       }
       return llvm::formatv("stub at {0:x}", t).str();
@@ -2000,19 +2008,47 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       for (unsigned j = 0; j < ps.fpArgs && j < fpArgs.size(); ++j)
         ownArgRegs.set(fpArgs[j]);
     }
-  auto pushCallInputs = [&](Value target, ValueRange state,
+  // Lazy dominance check: if a volatile argument register was clobbered by an
+  // earlier dominating call yet holds its entry value at `op`, the caller
+  // explicitly saved it across that call and restored it as an argument.
+  std::optional<DominanceInfo> domInfo;
+  llvm::SmallVector<mach::CallOp> allCalls;
+  bool callsCollected = false;
+  auto clobberedBefore = [&](Operation *op, unsigned reg) -> bool {
+    if (!op || ci.calleeSaved.test(reg))
+      return false;
+    if (!callsCollected) {
+      callsCollected = true;
+      fn.walk([&](mach::CallOp c) { allCalls.push_back(c); });
+    }
+    if (allCalls.empty())
+      return false;
+    if (!domInfo)
+      domInfo.emplace(fn);
+    for (mach::CallOp prev : allCalls) {
+      if (prev.getOperation() == op)
+        continue;
+      if (prev->hasAttr("kraftwerk.preserves_ret") && reg == kRet)
+        continue;
+      if (domInfo->dominates(prev.getOperation(), op))
+        return true;
+    }
+    return false;
+  };
+  auto pushCallInputs = [&](Operation *callOp, Value target, ValueRange state,
                             const std::optional<CallSummary> &s) {
+    const bool complete = s && s->complete;
     // Its stack arguments (and Win64 home space) from the call's rsp;
-    // without a summary anything above it.
+    // without a complete summary anything above it.
     // Apple arm64: a variadic callee's extra arguments are the 8-byte
     // slots stored from the call's stack pointer up.
     int64_t appleVa = 0;
-    if (s && s->variadic && appleVariadic)
+    if (complete && s->variadic && appleVariadic)
       appleVa = 8 * int64_t(appleVaSlots(state[kSp]));
     // A variadic import with a constant format: exactly its arguments, in
     // registers in convention order (Win64: by position), then stack slots.
     std::optional<std::vector<unsigned>> fmtRegs;
-    if (s && s->variadic && !appleVariadic && s->formatArg >= 0 &&
+    if (complete && s->variadic && !appleVariadic && s->formatArg >= 0 &&
         unsigned(s->formatArg) < intArgs.size()) {
       llvm::APInt at;
       std::optional<std::vector<bool>> seq;
@@ -2041,10 +2077,10 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
     }
     // (From the call's rsp, which points at the pushed return address.)
     readFrom(state[kSp],
-             s ? int64_t(arch->callPushBytes) + int64_t(ci.homeSpace) + 8 * int64_t(s->stackArgs) + appleVa : -1,
+             complete ? int64_t(arch->callPushBytes) + int64_t(ci.homeSpace) + 8 * int64_t(s->stackArgs) + appleVa : -1,
              true);
     push(target);
-    if (s) {
+    if (complete) {
       // (Win64: each position passes its integer or its float register.)
       bool win = conv == x86::Convention::Win64;
       for (unsigned j = 0; j < s->intArgs && j < intArgs.size(); ++j)
@@ -2098,12 +2134,11 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
         push(state[kRet]);
       }
     } else {
-      // An unknown callee takes the arguments the caller sets, as a
-      // prefix in convention order (C passes no gaps): the GPRs up to the
-      // last one set, the vector registers likewise, other argument
-      // registers (al, upper halves) when set. A register left as it came
-      // in after the last one set is not passed: a pass-through of the
-      // caller's own trailing argument is lost (as in the variadic case).
+      // An unknown (or incomplete) callee takes the arguments the caller sets,
+      // as a prefix in convention order (C passes no gaps): the GPRs up to the
+      // last one set, the vector registers likewise, other argument registers
+      // (al, upper halves) when set. A volatile register restored to its entry
+      // value after an earlier dominating call was explicitly saved and passed.
       // Garbage: undefined, or what an earlier call left in a register it
       // does not return in; no argument comes after it.
       auto garbage = [&](unsigned reg) {
@@ -2121,7 +2156,9 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
         if (garbage(reg))
           return false;
         auto a = dyn_cast<BlockArgument>(state[reg]);
-        return !(a && a.getOwner() == &entry && a.getArgNumber() == reg) || ownArgRegs.test(reg);
+        if (a && a.getOwner() == &entry && a.getArgNumber() == reg)
+          return ownArgRegs.test(reg) || clobberedBefore(callOp, reg);
+        return true;
       };
       auto prefix = [&](const std::vector<unsigned> &regs) {
         unsigned last = 0;
@@ -2133,6 +2170,19 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       };
       prefix(intArgs);
       prefix(fpArgs);
+      // Win64: an incomplete callee that is already proven to read stack
+      // arguments occupies all four positional register slots (rcx..r9 /
+      // xmm0..xmm3) before stack slot 0.
+      if (s && s->stackArgs > 0 && conv == x86::Convention::Win64) {
+        for (unsigned j = 0; j < intArgs.size(); ++j) {
+          if (j < fpArgs.size() && set(fpArgs[j]) && !set(intArgs[j]))
+            push(state[fpArgs[j]]);
+          else if (!garbage(intArgs[j]))
+            push(state[intArgs[j]]);
+          else if (j < fpArgs.size() && !garbage(fpArgs[j]))
+            push(state[fpArgs[j]]);
+        }
+      }
       for (unsigned i = 0; i < kNumStateValues; ++i)
         if (ci.arguments.test(i) && !llvm::is_contained(intArgs, i) &&
             !llvm::is_contained(fpArgs, i) && set(i))
@@ -2147,7 +2197,9 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
   auto summaryOfCall = [&](mach::CallOp call) -> std::optional<CallSummary> & {
     auto it = callSummaries.find(call);
     if (it == callSummaries.end())
-      it = callSummaries.try_emplace(call, calleeSummary(call.getTarget(), nullptr))
+      it = callSummaries
+               .try_emplace(call, calleeSummary(call.getTarget(), nullptr,
+                                                /*allowIncomplete=*/true))
                .first;
     return it->second;
   };
@@ -2203,7 +2255,7 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
     if (auto j = dyn_cast<mach::JumpIndirectOp>(op);
         j && j.getState().size() == kNumStateValues) {
       std::optional<CallSummary> s;
-      std::string kind = tailTarget(j, s);
+      std::string kind = tailTarget(j, s, /*allowIncomplete=*/true);
       if (kind == "switch-default") {
         // Out-of-table targets of a resolved switch: no exit of their own,
         // unless the function has no other (below).
@@ -2212,7 +2264,7 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       }
       anyExit = true;
       if (kind == "tail") {
-        pushCallInputs(j.getTarget(), j.getState(), s);
+        pushCallInputs(j.getOperation(), j.getTarget(), j.getState(), s);
         return;
       }
       for (Value v : op->getOperands())
@@ -2233,7 +2285,8 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
     }
     if (auto call = dyn_cast<mach::CallOp>(op);
         call && call.getArgs().size() == kNumStateValues) {
-      pushCallInputs(call.getTarget(), call.getArgs(), summaryOfCall(call));
+      pushCallInputs(call.getOperation(), call.getTarget(), call.getArgs(),
+                     summaryOfCall(call));
       return;
     }
     if (op->hasTrait<OpTrait::IsTerminator>() || !isMemoryEffectFree(op))
@@ -2356,7 +2409,8 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
         readFrom(ld.getAddr(), byteSize(ld.getType()), false);
       if (auto call = dyn_cast<mach::CallOp>(d);
           call && call.getArgs().size() == kNumStateValues) {
-        pushCallInputs(call.getTarget(), call.getArgs(), summaryOfCall(call));
+        pushCallInputs(call.getOperation(), call.getTarget(), call.getArgs(),
+                       summaryOfCall(call));
         continue;
       }
       // `setz al` / `mov al, 1` into the incoming rax: the upper bits are
@@ -4978,6 +5032,7 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
     }
   }
   unsigned rewritten = 0;
+  std::vector<llvm::StoreInst *> consumedStackArgStores;
   llvm::LLVMContext &ctx = m.getContext();
   for (llvm::CallInst *c : calls) {
     bool ok = c->getType()->isStructTy();
@@ -5119,14 +5174,94 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
           continue;
         }
       }
-    if (s && !s->complete)
+    unsigned partialStackArgs = 0;
+    if (s && !s->complete) {
+      // An incomplete summary cannot drop register arguments or fix the
+      // return type, but its stackArgs count comes purely from explicit
+      // [entryRsp + firstArgSlot + ...] loads observed in the callee.
+      partialStackArgs = s->stackArgs;
       s.reset();
+    }
     llvm::IRBuilder<> b(c);
     std::vector<llvm::Value *> args;
     std::vector<llvm::Type *> types;
     auto add = [&](llvm::Value *v) {
       args.push_back(v);
       types.push_back(v->getType());
+    };
+    auto rootedOffset = [&](llvm::Value *v) -> std::pair<llvm::Value *, int64_t> {
+      int64_t off = 0;
+      const llvm::DataLayout &dl = m.getDataLayout();
+      for (int d = 0; d < 12; ++d) {
+        if (auto *ip = llvm::dyn_cast<llvm::IntToPtrInst>(v)) {
+          v = ip->getOperand(0);
+          continue;
+        }
+        if (auto *bc = llvm::dyn_cast<llvm::BitCastInst>(v)) {
+          v = bc->getOperand(0);
+          continue;
+        }
+        if (auto *pi = llvm::dyn_cast<llvm::PtrToIntInst>(v)) {
+          v = pi->getOperand(0);
+          continue;
+        }
+        if (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(v)) {
+          llvm::APInt k(64, 0);
+          if (gep->accumulateConstantOffset(dl, k)) {
+            off += k.getSExtValue();
+            v = gep->getPointerOperand();
+            continue;
+          }
+          break;
+        }
+        if (auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
+          auto *k = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
+          if (k && (bo->getOpcode() == llvm::Instruction::Add ||
+                    bo->getOpcode() == llvm::Instruction::Sub)) {
+            off += bo->getOpcode() == llvm::Instruction::Add ? k->getSExtValue()
+                                                             : -k->getSExtValue();
+            v = bo->getOperand(0);
+            continue;
+          }
+        }
+        break;
+      }
+      return {v, off};
+    };
+    auto loadStackArg = [&](llvm::Value *sp, int64_t slotOff,
+                            unsigned idx) -> llvm::Value * {
+      const llvm::DataLayout &dl = m.getDataLayout();
+      auto [spRoot, spOff] = rootedOffset(sp);
+      int64_t targetOff = spOff + slotOff;
+      int64_t slotEnd = targetOff + int64_t(archI.pointerBytes);
+      // Forward a direct store to this exact stack argument slot in the same
+      // block (including narrow stores like `mov byte [rsp+0x20], cl` whose
+      // upper padding bytes would block an 8-byte load from forwarding).
+      for (llvm::Instruction *i = c->getPrevNode(); i; i = i->getPrevNode()) {
+        if (llvm::isa<llvm::CallBase>(i))
+          break;
+        if (auto *st = llvm::dyn_cast<llvm::StoreInst>(i)) {
+          auto [root, off] = rootedOffset(st->getPointerOperand());
+          if (root != spRoot) {
+            if (!llvm::isa<llvm::GlobalVariable>(root))
+              break;
+            continue;
+          }
+          llvm::Type *vt = st->getValueOperand()->getType();
+          int64_t sz = int64_t(dl.getTypeStoreSize(vt));
+          if (off == targetOff && sz > 0 && sz <= int64_t(archI.pointerBytes) &&
+              (vt->isIntegerTy() || vt->isFloatingPointTy() || vt->isPointerTy())) {
+            consumedStackArgStores.push_back(st);
+            return st->getValueOperand();
+          }
+          if (off < slotEnd && targetOff < off + sz)
+            break;
+        }
+      }
+      llvm::Value *at = b.CreateAdd(sp, b.getInt64(slotOff));
+      return b.CreateLoad(b.getIntNTy(8 * archI.pointerBytes),
+                          b.CreateIntToPtr(at, b.getPtrTy()),
+                          "stack_arg" + std::to_string(idx + 1));
     };
     unsigned namedArgs = 0; // variadic callee: its named arguments
     // Win64: each position passes its integer or its float register.
@@ -5195,13 +5330,9 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
             add(state(fpArgs[j]));
       }
       // Stack arguments: the callee's entry rsp is the call's rsp.
-      for (unsigned j = 0; j < s->stackArgs; ++j) {
-        llvm::Value *at = b.CreateAdd(
-            state(kSp), b.getInt64(firstArgSlot + archI.pointerBytes * j));
-        add(b.CreateLoad(b.getIntNTy(8 * archI.pointerBytes),
-                         b.CreateIntToPtr(at, b.getPtrTy()),
-                         "stack_arg" + std::to_string(j + 1)));
-      }
+      for (unsigned j = 0; j < s->stackArgs; ++j)
+        add(loadStackArg(state(kSp),
+                         firstArgSlot + int64_t(archI.pointerBytes) * j, j));
     } else {
       // Unknown callee: the argument registers the caller sets. Not set:
       // undefined, or what an earlier unknown call left (freeze(poison),
@@ -5277,6 +5408,9 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
         add(state(intArgs[j]));
       for (llvm::Value *v : liveFp)
         add(v);
+      for (unsigned j = 0; j < partialStackArgs; ++j)
+        add(loadStackArg(state(kSp),
+                         firstArgSlot + int64_t(archI.pointerBytes) * j, j));
     }
     std::vector<llvm::ExtractValueInst *> uses;
     bool usesIntRet = false, usesFpRet = false;
@@ -5380,6 +5514,104 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
     }
     c->eraseFromParent();
     ++rewritten;
+  }
+  // Clean up outgoing stack-argument stores that were just lifted into direct
+  // call arguments when targeting an unescaped `i64 %rsp` parameter strictly
+  // below entry rsp (this function's own private stack frame).
+  if (!consumedStackArgStores.empty()) {
+    const llvm::DataLayout &dl = m.getDataLayout();
+    llvm::DenseMap<llvm::Function *, llvm::SmallVector<llvm::StoreInst *, 8>> byFn;
+    for (llvm::StoreInst *st : consumedStackArgStores)
+      byFn[st->getFunction()].push_back(st);
+    for (auto &[fn, sts] : byFn) {
+      llvm::Argument *rspArg = nullptr;
+      for (llvm::Argument &a : fn->args()) {
+        if (a.getName() == "rsp" && a.getType()->isIntegerTy(64)) {
+          rspArg = &a;
+          break;
+        }
+      }
+      if (!rspArg)
+        continue;
+      struct Range {
+        int64_t lo, hi;
+      };
+      std::vector<Range> reads;
+      llvm::DenseMap<llvm::StoreInst *, Range> writeRanges;
+      bool rspEscapes = false;
+      llvm::SmallVector<std::pair<llvm::Value *, int64_t>, 16> work{{rspArg, 0}};
+      llvm::DenseSet<llvm::Value *> seen{rspArg};
+      while (!work.empty() && !rspEscapes) {
+        auto [v, off] = work.pop_back_val();
+        for (llvm::User *u : v->users()) {
+          if (auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(u)) {
+            auto *k = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
+            if (k && bo->getOperand(0) == v &&
+                (bo->getOpcode() == llvm::Instruction::Add ||
+                 bo->getOpcode() == llvm::Instruction::Sub)) {
+              int64_t noff = off + (bo->getOpcode() == llvm::Instruction::Add
+                                        ? k->getSExtValue()
+                                        : -k->getSExtValue());
+              if (seen.insert(bo).second)
+                work.push_back({bo, noff});
+              continue;
+            }
+            rspEscapes = true;
+            break;
+          }
+          if (llvm::isa<llvm::IntToPtrInst, llvm::BitCastInst>(u)) {
+            if (seen.insert(u).second)
+              work.push_back({u, off});
+            continue;
+          }
+          if (auto *g = llvm::dyn_cast<llvm::GetElementPtrInst>(u);
+              g && g->getPointerOperand() == v) {
+            llvm::APInt k(64, 0);
+            if (g->accumulateConstantOffset(dl, k)) {
+              if (seen.insert(g).second)
+                work.push_back({g, off + k.getSExtValue()});
+              continue;
+            }
+            rspEscapes = true;
+            break;
+          }
+          if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(u);
+              ld && ld->getPointerOperand() == v) {
+            int64_t sz = int64_t(dl.getTypeStoreSize(ld->getType()));
+            reads.push_back({off, off + sz});
+            continue;
+          }
+          if (auto *st = llvm::dyn_cast<llvm::StoreInst>(u);
+              st && st->getPointerOperand() == v && st->getValueOperand() != v) {
+            int64_t sz =
+                int64_t(dl.getTypeStoreSize(st->getValueOperand()->getType()));
+            writeRanges[st] = {off, off + sz};
+            continue;
+          }
+          rspEscapes = true;
+          break;
+        }
+      }
+      if (rspEscapes)
+        continue;
+      llvm::SmallPtrSet<llvm::StoreInst *, 8> erasedSet;
+      for (llvm::StoreInst *st : sts) {
+        if (!erasedSet.insert(st).second)
+          continue;
+        auto it = writeRanges.find(st);
+        if (it == writeRanges.end() || it->second.hi > 0)
+          continue;
+        Range wr = it->second;
+        bool readOverlap = false;
+        for (const Range &rd : reads)
+          if (wr.lo < rd.hi && rd.lo < wr.hi) {
+            readOverlap = true;
+            break;
+          }
+        if (!readOverlap)
+          st->eraseFromParent();
+      }
+    }
   }
   return rewritten;
 }

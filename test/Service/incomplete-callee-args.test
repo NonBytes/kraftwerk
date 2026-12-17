@@ -1,0 +1,76 @@
+# Regression: calling a callee with an incomplete summary (unresolved jump)
+# that takes 4 register args + 5 Win64 stack args (2 narrow bytes + 3 qwords),
+# where the caller saves r9 across earlier calls and restores it before the call.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: printf '%%s\n' \
+# RUN:   '.text' \
+# RUN:   '.globl helper, incomplete_callee, caller' \
+# RUN:   'helper:' \
+# RUN:   '  lea (%%rcx, %%rdx), %%rax' \
+# RUN:   '  ret' \
+# RUN:   'incomplete_callee:' \
+# RUN:   '  movzbl 0x28(%%rsp), %%eax' \
+# RUN:   '  addb 0x30(%%rsp), %%al' \
+# RUN:   '  movzbl %%al, %%eax' \
+# RUN:   '  add 0x38(%%rsp), %%rax' \
+# RUN:   '  add 0x40(%%rsp), %%rax' \
+# RUN:   '  add 0x48(%%rsp), %%rax' \
+# RUN:   '  add %%r9, %%rax' \
+# RUN:   '  add %%r8, %%rax' \
+# RUN:   '  add %%rdx, %%rax' \
+# RUN:   '  test %%rcx, %%rcx' \
+# RUN:   '  jz .Lret' \
+# RUN:   '  jmp *(%%rcx)' \
+# RUN:   '.Lret:' \
+# RUN:   '  ret' \
+# RUN:   'caller:' \
+# RUN:   '  mov %%rbx, 0x08(%%rsp)' \
+# RUN:   '  mov %%rbp, 0x10(%%rsp)' \
+# RUN:   '  mov %%rsi, 0x18(%%rsp)' \
+# RUN:   '  mov %%rdi, 0x20(%%rsp)' \
+# RUN:   '  push %%r14' \
+# RUN:   '  sub $0x50, %%rsp' \
+# RUN:   '  mov %%rcx, %%r14' \
+# RUN:   '  mov %%rdx, %%rdi' \
+# RUN:   '  mov %%r8, %%rbx' \
+# RUN:   '  mov %%r9, %%rbp' \
+# RUN:   '  call helper' \
+# RUN:   '  mov %%rax, %%rsi' \
+# RUN:   '  mov %%rbx, %%rcx' \
+# RUN:   '  mov %%rdi, %%rdx' \
+# RUN:   '  call helper' \
+# RUN:   '  mov 0xa0(%%rsp), %%rcx' \
+# RUN:   '  mov %%rbp, %%r9' \
+# RUN:   '  mov %%rcx, 0x40(%%rsp)' \
+# RUN:   '  mov %%rax, %%r8' \
+# RUN:   '  mov 0x98(%%rsp), %%rcx' \
+# RUN:   '  mov %%rsi, %%rdx' \
+# RUN:   '  mov %%rcx, 0x38(%%rsp)' \
+# RUN:   '  mov 0x90(%%rsp), %%rcx' \
+# RUN:   '  mov %%rcx, 0x30(%%rsp)' \
+# RUN:   '  movzbl 0x88(%%rsp), %%ecx' \
+# RUN:   '  movb %%cl, 0x28(%%rsp)' \
+# RUN:   '  movzbl 0x80(%%rsp), %%ecx' \
+# RUN:   '  movb %%cl, 0x20(%%rsp)' \
+# RUN:   '  mov %%r14, %%rcx' \
+# RUN:   '  call incomplete_callee' \
+# RUN:   '  movzbl %%al, %%eax' \
+# RUN:   '  add $0x50, %%rsp' \
+# RUN:   '  pop %%r14' \
+# RUN:   '  mov 0x08(%%rsp), %%rbx' \
+# RUN:   '  mov 0x10(%%rsp), %%rbp' \
+# RUN:   '  mov 0x18(%%rsp), %%rsi' \
+# RUN:   '  mov 0x20(%%rsp), %%rdi' \
+# RUN:   '  ret' \
+# RUN:   > %t/inc.s
+# RUN: clang -target x86_64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-e,caller %t/inc.s -o %t/inc
+# RUN: kraftwerk-server %t/inc --tool=lift --tool-args='{"addr":"caller","view":"c","abi":"win64"}' | FileCheck %s
+#
+# CHECK: uint64_t caller(uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9, uint64_t rsp, uint8_t arg5, uint8_t arg6, uint64_t arg7, uint64_t arg8, uint64_t arg9)
+# CHECK-NOT: rsp - 0x
+# CHECK: uint64_t [[A9:t[0-9]+]] = arg9;
+# CHECK: uint64_t [[A8:t[0-9]+]] = arg8;
+# CHECK: uint64_t [[A7:t[0-9]+]] = arg7;
+# CHECK: uint8_t [[A6:t[0-9]+]] = arg6;
+# CHECK: uint8_t [[A5:t[0-9]+]] = arg5;
+# CHECK: incomplete_callee(rcx, {{.*}}, {{.*}}, r9, [[A5]], [[A6]], [[A7]], [[A8]], [[A9]])
