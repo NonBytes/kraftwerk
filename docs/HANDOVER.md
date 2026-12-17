@@ -726,6 +726,10 @@ J3 step 2: proxy objects, unflattening, dead branches
 (checked on the node_modules corpus). Next: self-defending, eval
 unpacking, Studio view.
 
+## Release 0.5.0 (2026-12-17)
+
+- Version 0.5.0 (CMakeLists.txt, web/package.json, web/package-lock.json, which had stayed at 0.3.0); `packaging/release-notes.md` rewritten (RISC-V, local RE models and the OSS index, snapshots and Windows API naming, pseudo C, Studio). Tag `v0.5.0` after a green manual release run on main.
+
 ## Snapshot null folds, suite back to green (2026-12-17)
 
 - A snapshot lift collapsed to `__builtin_unreachable()` when a writable global that is zero in the file is dereferenced (fixed in 73909de); stored lifts from before kept serving the bad C because the format was not bumped. Lift format 25. Bump `kLiftFormat` with every fix that changes lift output.

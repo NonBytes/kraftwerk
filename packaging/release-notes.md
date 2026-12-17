@@ -1,28 +1,34 @@
-Kraftwerk™ 0.4.0 — an MLIR-based lifter and deobfuscator for obfuscated code.
+Kraftwerk™ 0.5.0 — an MLIR-based lifter and deobfuscator for obfuscated code.
 
-## What's new in 0.4.0
+## What's new in 0.5.0
 
-**.NET / CIL support** (new)
-- **`kraftwerk-clr`** and Studio sessions for .NET / CIL assemblies (`.dll`, `.exe`, single-file bundles) and Portable PDBs: metadata reader, `clr` MLIR dialect, CIL lifter, abstract interpreter, deobfuscation, and pseudo-C# output.
+**RISC-V** (new)
+- RV64GC (LP64D / LP64) and RV32 (ILP32D) through LLVM MC, with Zb*, Zicond, Zfa, Zfh, Zacas and Zabha; ELF and Android binaries, PLT stubs, jump tables and typed FP parameters in the C view.
+- RVV 1.0 vector code with a static `vtype` dataflow (floating point, add-with-carry, mask scans, `vcompress`, `vrgatherei16`, `vfrec7` / `vfrsqrt7`).
 
-**Windows `.lib` (COFF archive) support** (new)
-- Open static `.lib` archives and short import libraries directly: COFF object section mapping, symbol resolution, synthetic `.idata`/`.plt` thunks, and x86-64/x86-32/ARM64 relocations.
+**Local RE models and stripped-binary OSS matching** (new)
+- A **Models…** manager in Studio: finds local GPUs, downloads the pre-trained GGUF models and the `oss-index.db`, and runs `llama-server` for the naming/agent model and the embedding encoder (32K context, flash attention, the GPU with the most VRAM).
+- A multi-version OSS index identifies library versions in fully stripped binaries and feeds the matched functions to CVE matching.
+- **Name (AI)** in the pseudo C view names functions, parameters and locals; large functions fall back to naming variables only.
 
-**Crypto & GUID analysis** (new)
-- Detect common crypto S-boxes, tables, and IVs (AES, DES, SHA-256/SHA-512, etc.) and crypto library structs (OpenSSL, mbedTLS, LibTomMath, wolfSSL, Crypto++), with a new **Crypto** pane, `find_crypto` tool, and crypto function xrefs.
-- Detect Windows GUIDs (16-byte binary and string forms) with a new **GUIDs** pane, `find_guids` tool, and data xrefs.
+**Memory snapshots and Windows binaries**
+- Snapshot lifts no longer collapse to `__builtin_unreachable()` when a writable global that is zero in the file is dereferenced as a pointer.
+- `GetProcAddress` / `dlsym` results are named `F_<Symbol>` and typed with the API's prototype; `LoadLibrary` / `dlopen` handles and the global slots they are stored in are named after the module and kept for the whole binary.
+- Control Flow Guard dispatch thunks (`guard_dispatch_icall`, `jmp rax`) lift as indirect calls; stripped `__security_check_cookie` and `__chkstk` helpers are detected, so `rax` survives epilogue checks.
+- PDB downloads from Microsoft's public symbol server, only on request, into a per-machine cache (`--symbol-server=none` turns it off).
 
-**C++ RTTI, function discovery & Lean verification**
-- Parallel function discovery, C++ RTTI parsing, typed `this` pointers, virtual call resolution, and vtable links in pseudo C.
-- Lean verification of MBA/deobfuscation steps and VM handler behavior summaries.
+**Pseudo C**
+- String literals for strings at named data addresses (a function's `static const char[]`), pointer-typed parameters, `table[i]` indexing.
+- Arguments of incomplete callees: restored volatile registers and proven stack arguments are kept.
+- Negative stack offsets (`rsp - 0x30`) no longer print as `g_ffffffffffffffd0[rsp]`; no crash on wide constants stored through the first argument.
+- x86: `call $+5` as a push, `pushfw` / `popfw`, more Windows API prototypes.
 
-**Pseudo C, PDB & Kraftwerk Studio improvements**
-- Inline string literals, `strcpy`/`memcpy`/`memset` idioms, hidden stack canaries (`__security_check_cookie`), Win64 stack argument naming (`arg5..`), demangled C++ callee names, and `void` return inference across branches.
-- Unicode strings and data xrefs in the Strings pane; PDB file open/drop dialog and Windows RSDS lookup; reduced peak memory during cold PDB/DWARF loads; x64 prolog frame-pointer recovery and EH funclet handling; content-addressed uploads.
+**Kraftwerk Studio**
+- File and folder browser for binaries, memory dumps and models; Settings dialog with themes (including LCARS), fonts and sizes; clickable mapped addresses in the pseudo C.
 
 ## About Kraftwerk
 
-**Lifting**: x86-64, i386, AArch64, ARMv7 and eBPF machine code (ELF, PE, Mach-O, COFF `.lib`) to the `mach` dialect, LLVM IR, pseudo C and recompiled assembly, differentially tested against Unicorn and real hardware; .NET / CIL assemblies to the `clr` dialect and pseudo-C#; Android DEX/APK and Java class files/JARs to typed Java SSA (`jir`) and Java; WebAssembly to the `wasm` dialect; JavaScript and inline HTML `<script>` blocks to the `js` dialect and deobfuscated JavaScript.
+**Lifting**: x86-64, i386, AArch64, ARMv7, RISC-V and eBPF machine code (ELF, PE, Mach-O, COFF `.lib`) to the `mach` dialect, LLVM IR, pseudo C and recompiled assembly, differentially tested against Unicorn and real hardware; .NET / CIL assemblies to the `clr` dialect and pseudo-C#; Android DEX/APK and Java class files/JARs to typed Java SSA (`jir`) and Java; WebAssembly to the `wasm` dialect; JavaScript and inline HTML `<script>` blocks to the `js` dialect and deobfuscated JavaScript.
 
 **ML model files**: static safety checks for pickle/PyTorch, TorchScript, GGUF, safetensors, ONNX and Keras files.
 
