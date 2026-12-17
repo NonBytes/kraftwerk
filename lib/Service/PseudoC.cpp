@@ -220,6 +220,9 @@ class Printer {
   uint64_t entry_addr = 0; // Kraftwerk: the function's address (its applied locals)
   // Kraftwerk: the printed names of values (printPseudoC's `values`).
   const std::map<const llvm::Value *, std::string> &Names() const { return names; }
+  const std::map<uint64_t, kraftwerk::service::ResolvedGlobal> &InferredGlobals() const {
+    return inferred_globals;
+  }
   kraftwerk::service::StringReader read_string;
   kraftwerk::service::NameReader name_of;
   bool uses_null = false;
@@ -1145,6 +1148,11 @@ class Printer {
         return {v->var, kPrimary};
       return {"*(" + v->type + " *)" + Paren(Address(ptr), kUnary), kUnary};
     }
+    // Kraftwerk: a global slot whose dynamic API pointer was resolved in this
+    // function (`g_1433cc5b8 = GetProcAddress(..., "QueryApiImpl")` -> `pfn_QueryApiImpl`).
+    if (auto a = ConstDataAddr(ptr))
+      if (auto it = inferred_globals.find(*a); it != inferred_globals.end())
+        return {it->second.name, kPrimary};
     // Kraftwerk: a global accessed as its own type is just its name.
     if (auto *g = llvm::dyn_cast<llvm::GlobalVariable>(ptr);
         g && g->getValueType() == t && !StructName(g))
@@ -1665,9 +1673,9 @@ class Printer {
     }
     return {s + ")", kPrimary};
   }
-  // Kraftwerk: raw (unquoted) narrow C string at a constant data address, for
-  // dynamic API resolution (GetProcAddress / dlsym / wglGetProcAddress).
-  std::optional<std::string> RawCString(const llvm::Value *v) const {
+  // Kraftwerk: raw (unquoted) C string at a constant data address, for
+  // dynamic API & module resolution (GetProcAddress / dlsym / LoadLibrary*).
+  std::optional<std::string> RawCString(const llvm::Value *v, unsigned unit = 1) const {
     if (!read_string || !v)
       return std::nullopt;
     while (auto *ci = llvm::dyn_cast<llvm::CastInst>(v)) {
@@ -1697,9 +1705,68 @@ class Printer {
     }
     if (addr < 0x100)
       return std::nullopt;
+    if (unit == 2) {
+      if (auto s = read_string(addr, 2))
+        return s;
+      return read_string(addr, 4);
+    }
     if (auto s = read_string(addr, 1))
       return s;
     return read_string(addr, 3);
+  }
+  // If `c` loads or looks up a module (`LoadLibraryA/W`, `LoadLibraryExA/W`,
+  // `GetModuleHandleA/W`, `dlopen`), returns a clean identifier stem for the
+  // library ("xgameruntime.dll" -> "xgameruntime").
+  std::string DynamicModuleStem(const llvm::CallBase *c) const {
+    const llvm::Function *f = Callee(c);
+    if (!f || c->arg_size() == 0)
+      return {};
+    llvm::StringRef plain = f->getName();
+    if (plain.contains('!'))
+      plain = plain.rsplit('!').second;
+    plain.consume_front("__imp_");
+    if ((plain.starts_with("_") || plain.starts_with("@")) && plain.contains('@'))
+      plain = plain.drop_front(1).split('@').first;
+    unsigned unit = 0;
+    if (plain == "LoadLibraryA" || plain == "LoadLibraryExA" ||
+        plain == "GetModuleHandleA" || plain == "dlopen")
+      unit = 1;
+    else if (plain == "LoadLibraryW" || plain == "LoadLibraryExW" ||
+             plain == "GetModuleHandleW")
+      unit = 2;
+    if (!unit)
+      return {};
+    auto raw = RawCString(c->getArgOperand(0), unit);
+    if (!raw || raw->empty())
+      return {};
+    llvm::StringRef s(*raw);
+    if (size_t slash = s.find_last_of("/\\"); slash != llvm::StringRef::npos)
+      s = s.drop_front(slash + 1);
+    // Strip common shared-library / executable extensions (case-insensitive).
+    std::string low = s.lower();
+    if (size_t soPos = low.find(".so."); soPos != std::string::npos)
+      s = s.take_front(soPos);
+    else {
+      for (llvm::StringRef ext : {".dll", ".exe", ".drv", ".ocx", ".sys", ".dylib", ".so"}) {
+        if (llvm::StringRef(low).ends_with(ext)) {
+          s = s.drop_back(ext.size());
+          break;
+        }
+      }
+    }
+    std::string stem;
+    for (char ch : s) {
+      if (std::isalnum(static_cast<unsigned char>(ch)))
+        stem.push_back(ch);
+      else if (!stem.empty() && stem.back() != '_')
+        stem.push_back('_');
+    }
+    while (!stem.empty() && stem.back() == '_')
+      stem.pop_back();
+    if (stem.empty() || stem.size() > 48 ||
+        std::isdigit(static_cast<unsigned char>(stem[0])))
+      return {};
+    return stem;
   }
   // If `c` is a dynamic symbol lookup (`GetProcAddress(hMod, "Name")`,
   // `dlsym(h, "Name")`, `wglGetProcAddress("Name")`, ...), returns the valid
@@ -2610,6 +2677,7 @@ class Printer {
   // InferTypes); VarType is the declared type of a printed value.
   std::map<const llvm::Value *, std::string> var_types, name_hints;
   std::map<const llvm::Value *, const llvm::json::Object *> resolved_proc;
+  std::map<uint64_t, kraftwerk::service::ResolvedGlobal> inferred_globals;
   std::map<const llvm::Argument *, std::string> arg_types; // Kraftwerk: from library calls
   // Kraftwerk: parameters only ever dereferenced at one width: printed
   // as uintW_t * and indexed (p[i]); the element size.
@@ -2681,15 +2749,10 @@ class Printer {
     }
     if (applied_globals.empty())
       return nullptr;
-    const llvm::Value *x = nullptr;
-    if (auto *ce = llvm::dyn_cast<llvm::ConstantExpr>(ptr); ce && ce->getOpcode() == llvm::Instruction::IntToPtr)
-      x = ce->getOperand(0);
-    else if (auto *ip = llvm::dyn_cast<llvm::IntToPtrInst>(ptr))
-      x = ip->getOperand(0);
-    auto *k = llvm::dyn_cast_or_null<llvm::ConstantInt>(x);
-    if (!k)
+    auto addr = ConstDataAddr(ptr);
+    if (!addr)
       return nullptr;
-    auto it = applied_globals.find(k->getZExtValue());
+    auto it = applied_globals.find(*addr);
     if (it == applied_globals.end() || it->second.size != DL.getTypeStoreSize(t).getFixedValue())
       return nullptr;
     return &it->second;
@@ -3284,6 +3347,7 @@ void Printer::InferTypes() {
     std::set<std::string> use; // parameter types it is passed as
     std::set<std::string> names;
     std::set<std::string> procSyms; // GetProcAddress / dlsym resolved symbol names
+    std::set<std::string> modStems; // LoadLibrary / dlopen resolved module stems
     const llvm::json::Value *defType = nullptr, *useType = nullptr;
   };
   std::map<const llvm::Value *, Evidence> ev;
@@ -3309,6 +3373,15 @@ void Printer::InferTypes() {
           ev[ld].def = lib->spell(*t);
           ev[ld].defType = t;
           ev[ld].names.insert(n);
+        } else if (const auto *ag = AppliedGlobal(ld->getPointerOperand(), ld->getType())) {
+          // A loaded global function pointer (e.g. `pfn_VirtualAlloc` from a
+          // prior GetProcAddress lift): propagate its API signature and name.
+          llvm::StringRef vname(ag->var);
+          if (vname.starts_with("pfn_") && vname.size() > 4) {
+            ev[ld].procSyms.insert(vname.drop_front(4).str());
+          } else if (!ag->type.empty() && !ag->var.empty()) {
+            ev[ld].names.insert(ag->var);
+          }
         }
         continue;
       }
@@ -3325,6 +3398,8 @@ void Printer::InferTypes() {
       if (c && !c->getType()->isVoidTy()) {
         if (std::string sym = DynamicProcSymbol(c); !sym.empty())
           ev[c].procSyms.insert(sym);
+        else if (std::string mod = DynamicModuleStem(c); !mod.empty())
+          ev[c].modStems.insert(mod);
       }
       const llvm::json::Object *e = c ? LibFunc(c) : nullptr;
       if (!e)
@@ -3428,6 +3503,7 @@ void Printer::InferTypes() {
       g.useType = x.useType;
     g.names.insert(x.names.begin(), x.names.end());
     g.procSyms.insert(x.procSyms.begin(), x.procSyms.end());
+    g.modStems.insert(x.modStems.begin(), x.modStems.end());
   }
   auto signedOk = [](const llvm::Value *v) {
     for (const llvm::User *u : v->users()) {
@@ -3447,6 +3523,36 @@ void Printer::InferTypes() {
   std::map<const void *, std::vector<const llvm::Instruction *>> byGroup;
   for (const llvm::Instruction *m : members)
     byGroup[find(m)].push_back(m);
+  // Helper: record any unnamed global data slot that receives a resolved
+  // dynamic API pointer (`g_1433cc5b8 = F_QueryApiImpl` -> `pfn_QueryApiImpl`)
+  // or module handle (`g_1433cc5b0 = hMod_xgameruntime` -> `g_hMod_xgameruntime`).
+  auto recordGlobalStores = [&](const std::vector<const llvm::Instruction *> &ms,
+                                const std::string &sym,
+                                const std::string &globalName,
+                                const std::string &gtype) {
+    std::set<const llvm::Instruction *> mset(ms.begin(), ms.end());
+    for (auto &bb : F)
+      for (auto &ins : bb) {
+        auto *st = llvm::dyn_cast<llvm::StoreInst>(&ins);
+        if (!st)
+          continue;
+        auto *val = llvm::dyn_cast<llvm::Instruction>(root(st->getValueOperand()));
+        if (!val || !mset.count(val))
+          continue;
+        const llvm::Value *ptr = st->getPointerOperand();
+        auto addr = ConstDataAddr(ptr);
+        if (!addr || *addr < 0x1000)
+          continue;
+        // Never overwrite an explicitly named global or already-typed global.
+        if (auto *gv = llvm::dyn_cast<llvm::GlobalVariable>(ptr);
+            gv && !gv->getName().starts_with("g_"))
+          continue;
+        if (AppliedGlobal(ptr, st->getValueOperand()->getType()))
+          continue;
+        inferred_globals[*addr] =
+            kraftwerk::service::ResolvedGlobal{*addr, sym, globalName, gtype};
+      }
+  };
   for (auto &[root, x] : group) {
     std::vector<const llvm::Instruction *> &ms = byGroup[root];
     if (x.procSyms.size() == 1) {
@@ -3478,11 +3584,26 @@ void Printer::InferTypes() {
                 taken.insert(l.name);
               }
             }
+          recordGlobalStores(ms, sym, "pfn_" + sym, fnType);
           continue;
         }
       }
       // Symbol not in TypeLibrary: keep `F_<sym>` name and fall through to
       // assign `FARPROC` / `void *` from GetProcAddress / dlsym.
+      std::string fallbackType = (!x.def.empty() && x.def != "\x01") ? x.def : "void *";
+      recordGlobalStores(ms, sym, "pfn_" + sym, fallbackType);
+      for (auto &[off, l] : locals)
+        if (find(&l) == root && !l.mixed && l.loaded && !taken.count(hint)) {
+          l.name = hint;
+          taken.insert(l.name);
+        }
+    } else if (x.modStems.size() == 1) {
+      const std::string &stem = *x.modStems.begin();
+      std::string hint = "hMod_" + stem;
+      for (const llvm::Instruction *m : ms)
+        name_hints[m] = hint;
+      std::string modType = (!x.def.empty() && x.def != "\x01") ? x.def : "void *";
+      recordGlobalStores(ms, stem, "g_hMod_" + stem, modType);
       for (auto &[off, l] : locals)
         if (find(&l) == root && !l.mixed && l.loaded && !taken.count(hint)) {
           l.name = hint;
@@ -6230,6 +6351,7 @@ kraftwerk::service::PseudoC kraftwerk::service::printPseudoC(
   std::string text;
   unsigned unsupported = 0;
   std::map<std::string, const llvm::Value *> values;
+  std::vector<kraftwerk::service::ResolvedGlobal> resolvedGlobals;
   for (int round = 0; round < 8; ++round) {
     Printer p(f);
     p.base = base;
@@ -6255,6 +6377,9 @@ kraftwerk::service::PseudoC kraftwerk::service::printPseudoC(
     for (const auto &[v, n] : p.Names())
       if (!llvm::isa<llvm::Constant>(v))
         values.emplace(n, v);
+    resolvedGlobals.clear();
+    for (const auto &[a, rg] : p.InferredGlobals())
+      resolvedGlobals.push_back(rg);
     if (p.iv_conflicts.empty())
       break;
     disabled.insert(p.iv_conflicts.begin(), p.iv_conflicts.end());
@@ -6262,6 +6387,7 @@ kraftwerk::service::PseudoC kraftwerk::service::printPseudoC(
   PseudoC out;
   out.unsupported = unsupported;
   out.values = std::move(values);
+  out.resolvedGlobals = std::move(resolvedGlobals);
   // Split the address markers off the lines.
   llvm::StringRef rest(text);
   while (!rest.empty()) {

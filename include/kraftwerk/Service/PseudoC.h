@@ -21,6 +21,13 @@ namespace kraftwerk::service {
 class PrototypeDB;
 class TypeLibrary;
 
+struct ResolvedGlobal {
+  uint64_t addr = 0;
+  std::string symbol; // resolved API name ("QueryApiImpl", "VirtualAlloc")
+  std::string name;   // suggested global name ("pfn_QueryApiImpl")
+  std::string type;   // C type spelling ("LPVOID (*)(...)" or "FARPROC" / "void *")
+};
+
 struct PseudoC {
   std::string text;
   /// The main function's variables: printed name -> the value it stands
@@ -28,6 +35,9 @@ struct PseudoC {
   std::map<std::string, const llvm::Value *> values;
   std::vector<uint64_t> lineAddrs; // per line: the instruction address (0: none)
   unsigned unsupported = 0;        // constructs printed as UNSUPPORTED(...)
+  /// Global function-pointer slots populated by GetProcAddress/dlsym in this
+  /// function (so the session can name and type them across the binary).
+  std::vector<ResolvedGlobal> resolvedGlobals;
 };
 
 /// `f` (an optimized C-view function) as C; `base` maps its debug lines to

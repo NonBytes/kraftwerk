@@ -275,3 +275,49 @@ std::string Session::applyType(const std::string &rawKey, const std::string &dec
   }
   return "";
 }
+
+unsigned Session::recordResolvedGlobals(const std::vector<service::ResolvedGlobal> &globals) {
+  if (globals.empty())
+    return 0;
+  auto img = image();
+  const TypeLibrary *lib = TypeLibrary::get(service::typeLibraryName(*img));
+  auto applied = appliedTypes();
+  bool appliedChanged = false;
+  unsigned added = 0;
+
+  for (const service::ResolvedGlobal &rg : globals) {
+    if (rg.addr == 0 || rg.name.empty())
+      continue;
+    if (img->isExecutable(rg.addr) || img->importAt(rg.addr))
+      continue;
+    // Never overwrite an existing user name or real binary symbol.
+    bool hadName = !nameAt(rg.addr).empty() || img->symbolAt(rg.addr).has_value();
+    if (!hadName) {
+      setName(rg.addr, rg.name);
+      ++added;
+    }
+    if (!lib || rg.type.empty())
+      continue;
+    std::string key = "global:" + llvm::utohexstr(rg.addr, true);
+    if (applied.count(key))
+      continue;
+    std::string decl = rg.type;
+    std::string extra, error;
+    if (!appliedLine(key, {decl, rg.name}, *lib, extra, error)) {
+      // Fallback to FARPROC / void * if a complex function-pointer decl didn't parse.
+      decl = lib->entry(TypeLibrary::Type, "FARPROC") ? "FARPROC" : "void *";
+      extra.clear();
+      error.clear();
+      if (!appliedLine(key, {decl, rg.name}, *lib, extra, error))
+        continue;
+    }
+    applied[key] = {decl, rg.name};
+    appliedChanged = true;
+  }
+
+  if (appliedChanged) {
+    setExtra("applied_types", storeApplied(applied));
+    rebuildUserTypes();
+  }
+  return added;
+}

@@ -12,6 +12,7 @@
 #define KRAFTWERK_SERVICE_LIFTPIPELINE_H
 
 #include "kraftwerk/Service/CallSummary.h"
+#include "kraftwerk/Service/PseudoC.h"
 #include "kraftwerk/Support/BinaryImage.h"
 #include "kraftwerk/Support/Lean.h"
 #include "kraftwerk/Target/X86/Resolve.h"
@@ -127,6 +128,9 @@ struct LiftResult {
   TextView mach, llvm, llvmOpt, assembly;
   /// C of the C view (needs `abi`; empty otherwise).
   TextView pseudoC;
+  /// Global function-pointer slots populated by GetProcAddress/dlsym in this
+  /// lift (propagated to Session names & applied global types).
+  std::vector<ResolvedGlobal> resolvedGlobals;
   std::vector<LiftDiagnostic> diagnostics;
   x86::ResolveStats stats;
   MBAStats mba;

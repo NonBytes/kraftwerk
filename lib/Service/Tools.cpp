@@ -387,7 +387,10 @@ LiftResult liftFor(ToolContext &ctx, const json::Object &a, bool wantText,
     x86::Convention c = *conv;
     req.callees = [sp, c](uint64_t t) { return sp->summary(c, t); };
   }
-  return runLift(*ctx.session.image(), req);
+  LiftResult r = runLift(*ctx.session.image(), req);
+  if (r.ok && !r.resolvedGlobals.empty())
+    ctx.session.recordResolvedGlobals(r.resolvedGlobals);
+  return r;
 }
 
 //===----------------------------------------------------------------------===//

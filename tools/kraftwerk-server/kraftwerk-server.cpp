@@ -5250,8 +5250,11 @@ void addRoutes(httplib::Server &svr) {
         lr.callees = [s, c](uint64_t t) { return s->summary(c, t); };
       }
       job->result = runLift(*img, lr);
-      if (job->result.ok && !job->cancel)
+      if (job->result.ok && !job->cancel) {
+        if (!job->result.resolvedGlobals.empty())
+          s->recordResolvedGlobals(job->result.resolvedGlobals);
         storeJobLift(*s, *job, *deps, key);
+      }
       job->done = true;
     }).detach();
     sendJson(res, json::Object{{"job", id}});

@@ -1,32 +1,53 @@
-# Dynamic API resolution naming & typing in Pseudo C (lib/Service/PseudoC.cpp):
-#   ret = GetProcAddress(hMod, "XErrorReport") -> FARPROC F_XErrorReport
-#   ret = GetProcAddress(hMod, "VirtualAlloc") -> LPVOID (*F_VirtualAlloc)(LPVOID, SIZE_T, DWORD, DWORD)
-#     and subsequent calls through F_VirtualAlloc get typed/named arguments without casts.
+# Dynamic module & API resolution naming/typing in Pseudo C
+# (lib/Service/PseudoC.cpp, Session::recordResolvedGlobals):
+#   1. `LoadLibraryExA("xgameruntime.dll", ...)` -> `HMODULE hMod_xgameruntime`
+#      and storing it to an unnamed global renames & types `g_hMod_xgameruntime`.
+#   2. `GetProcAddress(hMod, "XErrorReport")` -> `FARPROC F_XErrorReport`
+#      and storing it to an unnamed global renames & types `pfn_XErrorReport`.
+#   3. `GetProcAddress(hMod, "VirtualAlloc")` -> `LPVOID (*F_VirtualAlloc)(LPVOID, SIZE_T, DWORD, DWORD)`
+#      and storing it to an unnamed global persists `pfn_VirtualAlloc` so OTHER
+#      functions calling through the global get its name & typed/named constants.
 #
-# RUN: rm -rf %t && mkdir -p %t
+# RUN: rm -rf %t && mkdir -p %t %t/proj
 # RUN: printf '%%s\n' \
 # RUN:   '.section .rodata,"a"' \
+# RUN:   'str_dll:     .asciz "xgameruntime.dll"' \
 # RUN:   'str_unknown: .asciz "XErrorReport"' \
 # RUN:   'str_known:   .asciz "VirtualAlloc"' \
 # RUN:   '.data' \
-# RUN:   'glob_fn:     .quad 0' \
+# RUN:   'glob_mod:     .quad 0' \
+# RUN:   'glob_unknown: .quad 0' \
+# RUN:   'glob_known:   .quad 0' \
 # RUN:   '.text' \
-# RUN:   '.globl GetProcAddress, resolve_apis' \
+# RUN:   '.globl LoadLibraryExA, GetProcAddress, resolve_apis, use_globals' \
+# RUN:   '.type LoadLibraryExA, @function' \
 # RUN:   '.type GetProcAddress, @function' \
 # RUN:   '.type resolve_apis, @function' \
+# RUN:   '.type use_globals, @function' \
+# RUN:   'LoadLibraryExA:' \
+# RUN:   '  lea (%rcx,%rdx), %rax' \
+# RUN:   '  add %r8, %rax' \
+# RUN:   '  ret' \
 # RUN:   'GetProcAddress:' \
 # RUN:   '  lea (%rcx,%rdx), %rax' \
 # RUN:   '  ret' \
 # RUN:   'resolve_apis:' \
 # RUN:   '  push %rbx' \
 # RUN:   '  sub $0x20, %rsp' \
-# RUN:   '  mov %rcx, %rbx' \
+# RUN:   '  lea str_dll(%rip), %rcx' \
+# RUN:   '  xor %edx, %edx' \
+# RUN:   '  mov $0x800, %r8d' \
+# RUN:   '  call LoadLibraryExA' \
+# RUN:   '  mov %rax, %rbx' \
+# RUN:   '  mov %rax, glob_mod(%rip)' \
+# RUN:   '  mov %rbx, %rcx' \
 # RUN:   '  lea str_unknown(%rip), %rdx' \
 # RUN:   '  call GetProcAddress' \
-# RUN:   '  mov %rax, glob_fn(%rip)' \
+# RUN:   '  mov %rax, glob_unknown(%rip)' \
 # RUN:   '  mov %rbx, %rcx' \
 # RUN:   '  lea str_known(%rip), %rdx' \
 # RUN:   '  call GetProcAddress' \
+# RUN:   '  mov %rax, glob_known(%rip)' \
 # RUN:   '  xor %ecx, %ecx' \
 # RUN:   '  mov $0x1000, %edx' \
 # RUN:   '  mov $0x3000, %r8d' \
@@ -35,11 +56,31 @@
 # RUN:   '  add $0x20, %rsp' \
 # RUN:   '  pop %rbx' \
 # RUN:   '  ret' \
+# RUN:   'use_globals:' \
+# RUN:   '  sub $0x28, %rsp' \
+# RUN:   '  mov glob_known(%rip), %rax' \
+# RUN:   '  xor %ecx, %ecx' \
+# RUN:   '  mov $0x2000, %edx' \
+# RUN:   '  mov $0x3000, %r8d' \
+# RUN:   '  mov $0x40, %r9d' \
+# RUN:   '  call *%rax' \
+# RUN:   '  add $0x28, %rsp' \
+# RUN:   '  ret' \
 # RUN:   > %t/gpa.s
 # RUN: clang -target x86_64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-e,resolve_apis %t/gpa.s -o %t/gpa.elf
 # RUN: %python %S/../Inputs/make-pe-from-elf.py %t/gpa.elf %t/gpa.exe
-# RUN: kraftwerk-server %t/gpa.exe --tool=lift --tool-args='{"addr":"resolve_apis","view":"c","abi":"win64"}' | FileCheck %s
 #
-# CHECK: FARPROC F_XErrorReport = GetProcAddress({{.*}}, "XErrorReport");
-# CHECK: LPVOID (*F_VirtualAlloc)(LPVOID, SIZE_T, DWORD, DWORD) = GetProcAddress({{.*}}, "VirtualAlloc");
-# CHECK: F_VirtualAlloc(0, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+# 1. Lift resolve_apis: names module handle, API pointers, and global slots.
+# RUN: kraftwerk-server %t/gpa.exe --project-dir=%t/proj --tool=lift --tool-args='{"addr":"resolve_apis","view":"c","abi":"win64"}' | FileCheck %s --check-prefix=RESOLVE
+# RESOLVE: HMODULE hMod_xgameruntime = LoadLibraryExA("xgameruntime.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+# RESOLVE: g_hMod_xgameruntime = hMod_xgameruntime;
+# RESOLVE: FARPROC F_XErrorReport = GetProcAddress(hMod_xgameruntime, "XErrorReport");
+# RESOLVE: pfn_XErrorReport = F_XErrorReport;
+# RESOLVE: LPVOID (*F_VirtualAlloc)(LPVOID, SIZE_T, DWORD, DWORD) = GetProcAddress(hMod_xgameruntime, "VirtualAlloc");
+# RESOLVE: pfn_VirtualAlloc = F_VirtualAlloc;
+# RESOLVE: F_VirtualAlloc(0, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+#
+# 2. Lift use_globals in a separate invocation using the same project DB:
+#    inherits pfn_VirtualAlloc and its full function-pointer type & constants!
+# RUN: kraftwerk-server %t/gpa.exe --project-dir=%t/proj --tool=lift --tool-args='{"addr":"use_globals","view":"c","abi":"win64"}' | FileCheck %s --check-prefix=CALLER
+# CALLER: pfn_VirtualAlloc(0, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);

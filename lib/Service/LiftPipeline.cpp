@@ -6473,6 +6473,7 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
           v->setName(n);
         }
         res.pseudoC = {std::move(pc.text), std::move(pc.lineAddrs)};
+        res.resolvedGlobals = std::move(pc.resolvedGlobals);
       }
     res.llvmOpt = printLLVM(*optMod, base);
   }

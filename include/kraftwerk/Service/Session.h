@@ -17,6 +17,7 @@
 #include "kraftwerk/Service/CallSummary.h"
 #include "kraftwerk/Service/Disassembler.h"
 #include "kraftwerk/Service/FunctionDiscovery.h"
+#include "kraftwerk/Service/PseudoC.h"
 #include "kraftwerk/Service/Rtti.h"
 #include "kraftwerk/Support/BinaryImage.h"
 
@@ -284,6 +285,10 @@ public:
     std::string decl, var;
   };
   std::map<std::string, AppliedType> appliedTypes() const;
+  /// Persists global function-pointer names & types discovered from
+  /// GetProcAddress/dlsym stores (never overwriting existing user names,
+  /// symbols, or applied global types). Returns the number of globals added.
+  unsigned recordResolvedGlobals(const std::vector<service::ResolvedGlobal> &globals);
 
 private:
   /// Builds and registers the overlay, routes the images to it.
