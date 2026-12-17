@@ -30,7 +30,9 @@
 #include "kraftwerk/Service/ProjectPaths.h"
 #include "kraftwerk/Service/Session.h"
 #include "kraftwerk/Service/CVE.h"
+#include "kraftwerk/Service/OssIndex.h"
 #include "kraftwerk/Service/Tools.h"
+#include "ModelManager.h"
 
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/CommandLine.h"
@@ -621,6 +623,7 @@ struct State {
 };
 
 State state;
+kraftwerk::server::ModelManager modelMgr;
 
 json::Value candidateJson(const DebugCandidate &c) {
   json::Object o{{"path", c.path}, {"exists", c.exists}, {"matches", c.matches}};
@@ -3786,13 +3789,83 @@ void addRoutes(httplib::Server &svr) {
             body->getString("patch_text").value_or("")))
       return sendError(res, llvm::toString(std::move(e)));
     json::Object result;
+    std::string ossIdx = body->getString("oss_index").value_or("").str();
+    if (ossIdx.empty())
+      ossIdx = modelMgr.effectiveOssIndexPath();
+    std::string embEp = body->getString("embedding_endpoint").value_or("").str();
+    if (embEp.empty())
+      embEp = modelMgr.effectiveEmbedEndpoint(true);
     CvePackageHint hint{body->getString("package").value_or("").str(),
                         body->getString("package_version").value_or("").str(),
                         body->getString("ecosystem").value_or("").str(),
-                        body->getString("source_dir").value_or("").str()};
+                        body->getString("source_dir").value_or("").str(),
+                        ossIdx,
+                        embEp};
     std::string text = matchCve(*s, adv, hunks, nullptr, &result, hint);
+    result["oss_index_active"] = !ossIdx.empty();
+    result["embedding_active"] = !embEp.empty();
     result["text"] = text + notes;
     sendJson(res, std::move(result));
+  });
+
+  svr.Post("/api/oss/identify", [](const httplib::Request &req, httplib::Response &res) {
+    NEED_SESSION(s);
+    auto body = parseBody(req, res);
+    if (!body)
+      return;
+    std::string idxPath = body->getString("index_path").value_or("").str();
+    if (idxPath.empty())
+      idxPath = modelMgr.effectiveOssIndexPath();
+    if (idxPath.empty())
+      return sendError(res, "no OSS index found (download or configure oss-index.db in Models)");
+    auto idx = OssIndex::open(idxPath);
+    if (!idx)
+      return sendError(res, llvm::toString(idx.takeError()));
+
+    OssMatchOptions opts;
+    if (auto projs = body->getString("projects"); projs && !projs->empty()) {
+      llvm::StringRef pr = *projs;
+      while (!pr.empty()) {
+        auto [h, r] = pr.split(',');
+        h = h.trim();
+        if (!h.empty())
+          opts.projectFilter.insert(h.lower());
+        pr = r;
+      }
+    }
+    if (auto ms = body->getNumber("min_score"))
+      opts.minScore = *ms;
+    if (auto mf = body->getInteger("max_functions"))
+      opts.maxFunctions = unsigned(std::clamp<int64_t>(*mf, 0, 20000));
+    bool useEmb = body->getBoolean("use_embeddings").value_or(true);
+    if (useEmb) {
+      std::string ep = body->getString("embedding_endpoint").value_or("").str();
+      if (ep.empty())
+        ep = modelMgr.effectiveEmbedEndpoint(true);
+      opts.embeddingEndpoint = ep;
+      opts.embeddingModel = body->getString("embedding_model").value_or("").str();
+    }
+
+    OssBinaryReport rep = (*idx)->matchBinary(*s, opts, nullptr);
+    unsigned renamed = 0;
+    if (body->getBoolean("apply_names").value_or(false)) {
+      for (const OssFunctionMatch &fm : rep.functions) {
+        if (fm.score < 0.85)
+          continue;
+        std::string cur = s->displayName(fm.addr);
+        if (!llvm::StringRef(cur).starts_with("sub_"))
+          continue;
+        s->setName(fm.addr, fm.funcName);
+        ++renamed;
+      }
+    }
+    json::Object out;
+    std::string text = OssIndex::formatReport(rep, &out);
+    out["text"] = text;
+    out["renamed"] = int64_t(renamed);
+    out["index_path"] = idxPath;
+    out["used_embeddings"] = !opts.embeddingEndpoint.empty() && (*idx)->embeddingDim() > 0;
+    sendJson(res, std::move(out));
   });
 
   svr.Post("/api/loader", [](const httplib::Request &req, httplib::Response &res) {
@@ -5924,6 +5997,63 @@ void addRoutes(httplib::Server &svr) {
                                {"models", std::move(names)}});
   });
 
+  svr.Get("/api/models/status", [](const httplib::Request &req, httplib::Response &res) {
+    bool refresh = req.get_param_value("refresh") == "1";
+    sendJson(res, modelMgr.statusJson(refresh));
+  });
+
+  svr.Post("/api/models/config", [](const httplib::Request &req, httplib::Response &res) {
+    auto body = parseBody(req, res);
+    if (!body)
+      return;
+    modelMgr.updateConfig(*body);
+    sendJson(res, modelMgr.statusJson(false));
+  });
+
+  svr.Post("/api/models/start", [](const httplib::Request &req, httplib::Response &res) {
+    auto body = parseBody(req, res);
+    if (!body)
+      return;
+    std::string slot = body->getString("slot").value_or("llm").str();
+    std::string err = modelMgr.startSlot(slot, &*body);
+    if (!err.empty())
+      return sendError(res, err, 400);
+    if (slot == "llm") {
+      std::lock_guard<std::mutex> g(state.mu);
+      state.agent.endpoint = modelMgr.llmEndpoint();
+    }
+    sendJson(res, modelMgr.statusJson(false));
+  });
+
+  svr.Post("/api/models/stop", [](const httplib::Request &req, httplib::Response &res) {
+    auto body = parseBody(req, res);
+    if (!body)
+      return;
+    std::string slot = body->getString("slot").value_or("llm").str();
+    modelMgr.stopSlot(slot);
+    sendJson(res, modelMgr.statusJson(false));
+  });
+
+  svr.Post("/api/models/download", [](const httplib::Request &req, httplib::Response &res) {
+    auto body = parseBody(req, res);
+    if (!body)
+      return;
+    std::string preset = body->getString("preset").value_or("").str();
+    std::string err = modelMgr.startDownload(preset);
+    if (!err.empty())
+      return sendError(res, err, 400);
+    sendJson(res, modelMgr.downloadJson());
+  });
+
+  svr.Get("/api/models/download", [](const httplib::Request &, httplib::Response &res) {
+    sendJson(res, modelMgr.downloadJson());
+  });
+
+  svr.Delete("/api/models/download", [](const httplib::Request &, httplib::Response &res) {
+    modelMgr.cancelDownload();
+    sendJson(res, modelMgr.downloadJson());
+  });
+
   svr.Get("/api/agent/tools", [](const httplib::Request &, httplib::Response &res) {
     sendJson(res, state.currentModel() ? modelToolSchemas()
                   : state.currentWasm() ? wasmToolSchemas()
@@ -6225,6 +6355,8 @@ int main(int argc, char **argv) {
   BinaryImage::setPreferredSlice(sliceOpt);
   state.agent.endpoint = llmEndpoint;
   state.agent.model = llmModel;
+  modelMgr.loadConfig();
+  std::atexit([] { modelMgr.stopAll(); });
 
   if (!oneTool.empty() || oneAnalyze || !onePatch.empty() || !oneCfg.empty() ||
       oneNameAll) {

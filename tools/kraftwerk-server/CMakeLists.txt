@@ -1,4 +1,4 @@
-add_llvm_executable(kraftwerk-server kraftwerk-server.cpp)
+add_llvm_executable(kraftwerk-server kraftwerk-server.cpp ModelManager.cpp)
 llvm_update_compile_flags(kraftwerk-server)
 # cpp-httplib needs exceptions and threads.
 if(MSVC)

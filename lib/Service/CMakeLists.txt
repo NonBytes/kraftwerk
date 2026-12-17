@@ -80,6 +80,7 @@ add_mlir_library(KraftwerkService
   Rtti.cpp
   LoopEvaluation.cpp
   CVE.cpp
+  OssIndex.cpp
   DebugTypes.cpp
   SourceLayout.cpp
   VarNames.cpp

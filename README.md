@@ -52,16 +52,18 @@ control flow and virtual-machine protection.
 - **VM devirtualization**: a native, JavaScript or WebAssembly function that
   runs an interpreter over constant bytecode is evaluated through it; the
   recovered program is kept in the IR as a `vm` dialect.
-- **CVE matching**: give a CVE id and Kraftwerk fetches the advisory and the
-  fix commit, finds the changed functions in the binary (also stripped) and
-  checks their lifted code for the fix. Guards the fix adds
-  (`if (len > 260) return …`, `if (b->len >= b->cap) …` with struct
-  layouts from DWARF, computed from the project's headers when there is
-  no debug info, or inferred from the code's loads; sums, bitfields,
-  `sizeof`) are proven present or missing with Z3 on the lifted
-  CFG, so off-by-one fixes are decided too; for installed packages,
-  the distribution's backported fixes count (dpkg / rpm version order).
-- **Kraftwerk Studio**, a local web UI with a built-in LLM agent.
+- **CVE matching & OSS library identification**: give a CVE id and Kraftwerk
+  fetches the advisory and the fix commit, finds the changed functions in the
+  binary (including fully stripped binaries via a local multi-version SQLite +
+  semantic-embedding OSS index) and checks their lifted code for the fix.
+  Guards the fix adds (`if (len > 260) return …`, `if (b->len >= b->cap) …`
+  with struct layouts from DWARF, computed from the project's headers when
+  there is no debug info, or inferred from the code's loads; sums, bitfields,
+  `sizeof`) are proven present or missing with Z3 on the lifted CFG, so
+  off-by-one fixes are decided too; for installed packages, the distribution's
+  backported fixes count (dpkg / rpm version order).
+- **Kraftwerk Studio**, a local web UI with a built-in LLM agent, local
+  `llama-server` model manager, and OSS/CVE scanner.
 
 How it is built, and why on MLIR, is the subject of a blog series:
 [reversing.software](https://reversing.software/).
@@ -429,10 +431,23 @@ serves the UI; nothing leaves your machine.
   pseudo C / `wasm` IR / LLVM IR views, deobfuscation, MBA,
   `start`/constructor emulation, VM devirtualization, strings and
   toolchain/crypto fingerprints.
-- An agent pane that talks to a local OpenAI-compatible endpoint (for
-  example `llama-server` on `127.0.0.1:8080`) and uses the lifter's tools
-  itself: it lifts, disassembles, searches and renames (functions, and the
-  parameters and variables in the pseudo C) instead of guessing.
+- **Local AI models & OSS/CVE Studio UI**: a toolbar **Models…** manager
+  discovers local GPUs (`llama-server --list-devices`), downloads pre-trained
+  GGUF models and the prebuilt `oss-index.db` from Hugging Face in one click,
+  and manages local `llama-server` instances for both the naming/agent LLM
+  and the Model B embedding encoder. The **Agent** pane and a one-click
+  **Name (AI)** button in the pseudo-C view rename functions, parameters, and
+  locals directly; the **CVE / OSS** pane scans stripped binaries for embedded
+  open-source library versions and feeds matched function addresses into the
+  Z3 CVE guard prover. Pre-trained weights and index on Hugging Face:
+  - [`pgarba/kraftwerk-re-qwen3-8b-v1-gguf`](https://huggingface.co/pgarba/kraftwerk-re-qwen3-8b-v1-gguf)
+    (primary `Qwen3-8B` `Q6_K` + `DFlash` drafter)
+  - [`pgarba/kraftwerk-re-bolt-e4b-v1-gguf`](https://huggingface.co/pgarba/kraftwerk-re-bolt-e4b-v1-gguf)
+    (fast batch-naming `Nemotron-3.5-Bolt-E4B` `Q6_K` companion)
+  - [`pgarba/kraftwerk-re-oss-embed-0.6b-v1-gguf`](https://huggingface.co/pgarba/kraftwerk-re-oss-embed-0.6b-v1-gguf)
+    (Model B `Qwen3-Embedding-0.6B` `Q8_0` encoder + 22-library `oss-index.db`)
+  See [`scripts/re-model/README.md`](scripts/re-model/README.md) for manual
+  `llama-server` commands and the full training pipeline.
 
 ## Building from source
 

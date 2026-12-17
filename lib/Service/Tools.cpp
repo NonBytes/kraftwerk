@@ -5,6 +5,7 @@
 #include "kraftwerk/Service/PseudoC.h"
 #include "kraftwerk/Service/VarNames.h"
 #include "kraftwerk/Service/CVE.h"
+#include "kraftwerk/Service/OssIndex.h"
 #include "kraftwerk/Service/DebugInfo.h"
 #include "kraftwerk/Service/SourceLayout.h"
 #include <set>
@@ -1872,7 +1873,9 @@ std::vector<Tool> makeTools() {
                    {"package", prop("string", "the binary's package name, if not installed here")},
                    {"package_version", prop("string", "its distribution version (e.g. 1.1.1n-0+deb11u5)")},
                    {"ecosystem", prop("string", "its distribution as OSV names it (e.g. Debian:11)")},
-                   {"source_dir", prop("string", "a local checkout of the project at the fix (struct layouts without debug info)")}});
+                   {"source_dir", prop("string", "a local checkout of the project at the fix (struct layouts without debug info)")},
+                   {"oss_index", prop("string", "optional path to local OSS sqlite index (oss-index.db) for stripped binaries")},
+                   {"embedding_endpoint", prop("string", "optional OpenAI-compatible /v1/embeddings URL for Model B matching")}});
   };
 
   t.push_back({"source_field",
@@ -1984,8 +1987,65 @@ std::vector<Tool> makeTools() {
                  std::string notes;
                  cveInputs(a, adv, hunks, notes);
                  CvePackageHint hint{argStr(a, "package"), argStr(a, "package_version"),
-                                     argStr(a, "ecosystem"), argStr(a, "source_dir")};
+                                     argStr(a, "ecosystem"), argStr(a, "source_dir"),
+                                     argStr(a, "oss_index"), argStr(a, "embedding_endpoint")};
                  return matchCve(ctx.session, adv, hunks, ctx.cancel, nullptr, hint) + notes;
+               }});
+
+  t.push_back({"oss_identify",
+               "Identify statically linked / stripped open-source libraries, "
+               "estimated versions, and matching function names using a local "
+               "OSS index (oss-index.db) and optional Model B embedding server.",
+               schema({{"index_path", prop("string", "path to oss-index.db (default $KRAFTWERK_OSS_INDEX or ~/.cache/kraftwerk/oss-index.db)")},
+                       {"projects", prop("string", "optional comma-separated project filter (e.g. zlib,libwebp)")},
+                       {"min_score", prop("number", "minimum similarity score [0..1] (default 0.65)")},
+                       {"max_functions", prop("integer", "maximum functions to scan (default 2000)")},
+                       {"embedding_endpoint", prop("string", "optional /v1/embeddings endpoint URL for Model B")},
+                       {"embedding_model", prop("string", "optional model name for /v1/embeddings")},
+                       {"apply_names", prop("boolean", "if true, rename matched sub_* functions in the session (score >= 0.85)")}}),
+               [](ToolContext &ctx, const json::Object &a) {
+                 std::string path = resolveOssIndexPath(argStr(a, "index_path"));
+                 if (path.empty())
+                   throw ToolError{"no OSS index found (pass index_path or set KRAFTWERK_OSS_INDEX)"};
+                 auto idx = OssIndex::open(path);
+                 if (!idx)
+                   throw ToolError{llvm::toString(idx.takeError())};
+                 OssMatchOptions opts;
+                 std::string projs = argStr(a, "projects");
+                 llvm::StringRef pr(projs);
+                 while (!pr.empty()) {
+                   auto [h, r] = pr.split(',');
+                   h = h.trim();
+                   if (!h.empty())
+                     opts.projectFilter.insert(h.lower());
+                   pr = r;
+                 }
+                 if (auto ms = a.getNumber("min_score"))
+                   opts.minScore = *ms;
+                 if (auto mf = a.getInteger("max_functions"))
+                   opts.maxFunctions = static_cast<unsigned>(std::max<int64_t>(0, *mf));
+                 opts.embeddingEndpoint = argStr(a, "embedding_endpoint");
+                 opts.embeddingModel = argStr(a, "embedding_model");
+
+                 OssBinaryReport rep = (*idx)->matchBinary(ctx.session, opts, ctx.cancel);
+                 unsigned renamed = 0;
+                 if (a.getBoolean("apply_names").value_or(false)) {
+                   for (const OssFunctionMatch &fm : rep.functions) {
+                     if (fm.score < 0.85)
+                       continue;
+                     std::string cur = ctx.session.displayName(fm.addr);
+                     if (!llvm::StringRef(cur).starts_with("sub_"))
+                       continue;
+                     ctx.session.setName(fm.addr, fm.funcName);
+                     if (ctx.emit)
+                       ctx.emit("annotate", json::Object{{"addr", hex(fm.addr)}, {"name", fm.funcName}});
+                     ++renamed;
+                   }
+                 }
+                 std::string out = OssIndex::formatReport(rep);
+                 if (renamed > 0)
+                   out += "\napplied " + std::to_string(renamed) + " high-confidence function names.\n";
+                 return out;
                }});
 
   t.push_back({"rename",

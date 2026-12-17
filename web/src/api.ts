@@ -205,7 +205,9 @@ export interface CveCandidate {
 }
 export interface CveResult {
   id: string; summary: string; verdict: string; text: string;
-  versions: { addr: Hex; text: string; verdict: string }[];
+  oss_index_active?: boolean;
+  embedding_active?: boolean;
+  versions: { addr?: Hex; text?: string; source?: string; project?: string; version_range?: string; confidence?: number; matched_functions?: number; verdict: string }[];
   /** The binary's package from the local package database (or given). */
   package?: { manager?: string; package?: string; source?: string; version?: string; distro?: string; verdict?: string };
   hunks: {
@@ -214,6 +216,106 @@ export interface CveResult {
     /** The hunk as in the diff: lines starting with '+', '-' or ' '. */
     lines: string[];
   }[];
+}
+export interface ModelsConfig {
+  llamaServerBin: string;
+  modelsDir: string;
+  gpuDevice: string;
+  llmModel: string;
+  llmDraft: string;
+  llmSpecType: string;
+  llmPort: number;
+  llmCtxSize: number;
+  llmParallel: number;
+  llmReasoningBudget: number;
+  embedModel: string;
+  embedPort: number;
+  embedEndpoint: string;
+  ossIndexPath: string;
+}
+export interface ManagedSlotStatus {
+  slot: 'llm' | 'embed';
+  managed: boolean;
+  pid: number;
+  port: number;
+  endpoint: string;
+  reachable: boolean;
+  loading: boolean;
+  model: string;
+  draft: string;
+  lastError: string;
+  logTail: string;
+}
+export interface ModelDownloadStatus {
+  running: boolean;
+  done: boolean;
+  cancelled: boolean;
+  presetId: string;
+  currentFile: string;
+  fileIndex: number;
+  fileTotal: number;
+  bytesDownloaded: number;
+  bytesExpected: number;
+  error: string;
+}
+export interface ModelPresetInfo {
+  id: string;
+  label: string;
+  description: string;
+  slot: 'llm' | 'embed';
+  installed: boolean;
+  approxBytes: number;
+  files: { repo: string; filename: string; role: string; dest: string; present: boolean; approxBytes: number }[];
+}
+export interface OssIndexInfo {
+  path: string;
+  exists: boolean;
+  sizeBytes?: number;
+  projects?: number;
+  signatures?: number;
+  embeddingDim?: number;
+  embeddingModel?: string;
+  error?: string;
+}
+export interface ModelsStatus {
+  offline: boolean;
+  llamaServerFound: boolean;
+  llamaServerBinResolved: string;
+  config: ModelsConfig;
+  gpus: { id: string; label: string }[];
+  localFiles: { path: string; name: string; sizeBytes: number }[];
+  ossIndex: OssIndexInfo;
+  llm: ManagedSlotStatus;
+  embed: ManagedSlotStatus;
+  presets: ModelPresetInfo[];
+  download: ModelDownloadStatus;
+}
+export interface OssLibraryMatch {
+  project: string;
+  best_version: string;
+  version_range: string;
+  top_versions: string[];
+  matched_functions: number;
+  discriminating_functions: number;
+  confidence: number;
+}
+export interface OssFunctionMatch {
+  addr: Hex;
+  project: string;
+  name: string;
+  versions: string[];
+  discriminating: boolean;
+  score: number;
+  method: string;
+}
+export interface OssIdentifyResult {
+  scanned_functions: number;
+  libraries: OssLibraryMatch[];
+  functions: OssFunctionMatch[];
+  text: string;
+  renamed: number;
+  index_path: string;
+  used_embeddings: boolean;
 }
 export interface RecentFile { path: string; name: string; format: string; opened: number; exists: boolean }
 /** A C++ class from RTTI (/api/rtti). */
@@ -424,6 +526,15 @@ export const api = {
   agentConfig: () => req<AgentConfig>('GET', '/api/agent/config'),
   setAgentConfig: (c: Partial<AgentConfig> & { apiKey?: string }) => req<AgentConfig>('POST', '/api/agent/config', c),
   agentModels: () => req<{ reachable: boolean; local: boolean; models?: string[]; error?: string }>('GET', '/api/agent/models'),
+  modelsStatus: (refresh = false) => req<ModelsStatus>('GET', refresh ? '/api/models/status?refresh=1' : '/api/models/status'),
+  setModelsConfig: (c: Partial<ModelsConfig>) => req<ModelsStatus>('POST', '/api/models/config', c),
+  startModel: (slot: 'llm' | 'embed', overrides?: Partial<ModelsConfig>) => req<ModelsStatus>('POST', '/api/models/start', { slot, ...(overrides ?? {}) }),
+  stopModel: (slot: 'llm' | 'embed') => req<ModelsStatus>('POST', '/api/models/stop', { slot }),
+  downloadModel: (preset: string) => req<ModelDownloadStatus>('POST', '/api/models/download', { preset }),
+  downloadStatus: () => req<ModelDownloadStatus>('GET', '/api/models/download'),
+  cancelDownload: () => req<ModelDownloadStatus>('DELETE', '/api/models/download'),
+  ossIdentify: (opts: { index_path?: string; projects?: string; min_score?: number; max_functions?: number; apply_names?: boolean; use_embeddings?: boolean }) =>
+    req<OssIdentifyResult>('POST', '/api/oss/identify', opts),
   nameAll: (o: NamingOptions) => req<{ ok: boolean }>('POST', '/api/agent/name-all', o),
   naming: () => req<NamingStatus>('GET', '/api/agent/name-all'),
   stopNaming: () => req<{ ok: boolean }>('DELETE', '/api/agent/name-all'),

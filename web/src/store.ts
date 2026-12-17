@@ -5,7 +5,8 @@ import { useSyncExternalStore } from 'react';
 import {
   api, big, hex, type FunctionExtent, type FunctionRow, type LiftOptions,
   type LiftResult, type SessionInfo, type AgentConfig, type Summary, type AnalysisStatus, type NamingStatus,
-  type CveResult, type LiftAllStatus, type DiscoveryOptions, type DiscoveryStatus } from './api';
+  type CveResult, type LiftAllStatus, type DiscoveryOptions, type DiscoveryStatus,
+  type ModelsStatus, type OssIdentifyResult } from './api';
 import { demangledOf } from './demangle';
 import { loadDexSession, refreshDexAnnotations } from './components/DexPanes';
 import { loadJsSession, refreshJsView } from './components/JsPanes';
@@ -181,7 +182,9 @@ export interface State {
   discovery: DiscoveryStatus | null;
   liftAll: LiftAllStatus | null;
   naming: NamingStatus | null;
-  dialog: null | { kind: 'open' | 'goto' | 'rename' | 'comment' | 'loader' | 'memoryDump' | 'agentSettings' | 'settings' | 'nameAll' | 'nameAllDex' | 'renameVar' | 'setType' | 'userTypes' | 'debugInfo' | 'discover'; addr?: bigint; word?: string };
+  modelsStatus: ModelsStatus | null;
+  ossReport: OssIdentifyResult | null;
+  dialog: null | { kind: 'open' | 'goto' | 'rename' | 'comment' | 'loader' | 'memoryDump' | 'agentSettings' | 'models' | 'settings' | 'nameAll' | 'nameAllDex' | 'renameVar' | 'setType' | 'userTypes' | 'debugInfo' | 'discover'; addr?: bigint; word?: string };
   /** Bumped when the user types change (the Types pane searches again). */
   typesVersion: number;
 }
@@ -245,6 +248,8 @@ let state: State = {
   discovery: null,
   liftAll: null,
   naming: null,
+  modelsStatus: null,
+  ossReport: null,
   dialog: null,
   typesVersion: 0,
 };
@@ -257,6 +262,16 @@ export function setState(patch: Partial<State> | ((s: State) => Partial<State>))
   const p = typeof patch === 'function' ? patch(state) : patch;
   state = { ...state, ...p };
   listeners.forEach((l) => l());
+}
+
+export async function refreshModelsStatus(refreshGpus = false): Promise<ModelsStatus | null> {
+  try {
+    const ms = await api.modelsStatus(refreshGpus);
+    setState({ modelsStatus: ms });
+    return ms;
+  } catch {
+    return null;
+  }
 }
 
 export function useStore<T>(sel: (s: State) => T): T {
@@ -297,7 +312,7 @@ export async function loadSession(session: SessionInfo | null) {
   setState({
     session, functions: [], selectedFunctions: new Set(), cursor: null, func: null, history: [], future: [],
     lift: null, chat: [], agentItems: [], xrefsFor: null, importNames: new Map(),
-    cve: null, cveMarks: new Map(), cveDiff: null,
+    cve: null, cveMarks: new Map(), cveDiff: null, ossReport: null,
   });
   if (!session) return;
   // Lift options are remembered across binaries: an ABI of the other

@@ -1,0 +1,22 @@
+# RX 7900 XTX (RDNA3 / gfx1100) ROCm training environment for Kraftwerk RE models.
+# Build:
+#   docker build -f scripts/re-model/Dockerfile.rocm -t kraftwerk-re-train .
+# Run:
+#   docker run --rm -it --device=/dev/kfd --device=/dev/dri \
+#     --group-add=video --ipc=host --shm-size=16G \
+#     -e PYTORCH_TUNABLEOP_ENABLED=1 \
+#     -e TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 \
+#     -v "$PWD:/workspace" -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
+#     -w /workspace kraftwerk-re-train \
+#     python3 scripts/re-model/train_rocm.py ...
+FROM rocm/pytorch:latest
+
+RUN pip install --no-cache-dir --upgrade \
+    "transformers>=4.49" \
+    "peft>=0.14" \
+    "trl>=0.15" \
+    "accelerate>=1.3" \
+    "datasets>=3.2" \
+    "safetensors" \
+    "sentencepiece" \
+    "protobuf"

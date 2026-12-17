@@ -4,7 +4,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { api, big, hex, type LeanResult, type LeanTheorem, type LiftOptions } from '../api';
 import { asmLanguage, cLanguage, llvmLanguage, mlirLanguage } from '../lang/languages';
-import { cancelLift, getState, liftCurrent, navigate, openFunction, setLiftOptions, setState, setStatus, useStore, displayName, type State, shownName } from '../store';
+import { cancelLift, getState, liftCurrent, navigate, openFunction, pollNaming, setLiftOptions, setState, setStatus, useStore, displayName, type State, shownName } from '../store';
 import { CodeView, type DataLinks, type LineBadge } from './CodeView';
 import { bubbleKind, bubbleTitle, openCveDiff } from './CveBubble';
 
@@ -351,6 +351,29 @@ export function OutputPane() {
           ))}
         </div>
         <span style={{ flex: 1 }} />
+        {tab === 'c' && r && r.ok && lift && (
+          <button
+            className="btn small"
+            title="Ask the local AI model to name this function, its parameters and local variables"
+            disabled={!!getState().naming?.running}
+            onClick={() => {
+              api.nameAll({
+                onlyUnnamed: false,
+                comments: true,
+                variables: true,
+                maxFunctions: 1,
+                parallel: 1,
+                minConfidence: 0,
+                functions: [hex(lift.addr)],
+              }).then(() => {
+                setStatus(`Naming ${shownName(displayName(lift.addr))} with AI…`);
+                pollNaming();
+              }).catch((e: any) => setStatus(String(e.message ?? e)));
+            }}
+          >
+            Name (AI)
+          </button>
+        )}
         {tab === 'c' && r && r.ok && (
           <label className="lift-opts" title="Replace the platform headers' #include lines with the definitions, constants and declarations the code uses">
             <input type="checkbox" checked={selfContained} onChange={(e) => {

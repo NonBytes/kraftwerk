@@ -162,6 +162,11 @@ struct CvePackageHint {
   /// computed from its headers when the binary has no debug info); empty:
   /// fetched from the fix commit.
   std::string sourceDir;
+  /// Optional path to a local SQLite OSS function/version index (`oss-index.db`);
+  /// empty uses `$KRAFTWERK_OSS_INDEX` or `~/.cache/kraftwerk/oss-index.db`.
+  std::string ossIndex;
+  /// Optional OpenAI-compatible `/v1/embeddings` endpoint for Model B semantic matching.
+  std::string embeddingEndpoint;
 };
 
 /// Matches the advisory and its fix against the session's binary: a

@@ -26,6 +26,7 @@
 #include "kraftwerk/Service/CVE.h"
 
 #include "kraftwerk/Service/LiftPipeline.h"
+#include "kraftwerk/Service/OssIndex.h"
 #include "kraftwerk/Service/SourceLayout.h"
 #include "kraftwerk/Dialect/Mach/MachOps.h"
 #include "kraftwerk/MBA/MBA.h"
@@ -1647,6 +1648,56 @@ std::string service::matchCve(Session &s, const CveAdvisory &adv,
                                               {"verdict", verdict}});
     }
   }
+  // Optional local OSS function/version index for stripped binaries without
+  // symbols or version strings.
+  std::unique_ptr<OssIndex> ossIndex;
+  std::string ossIndexPath = resolveOssIndexPath(hint.ossIndex);
+  if (!ossIndexPath.empty()) {
+    if (auto idx = OssIndex::open(ossIndexPath))
+      ossIndex = std::move(*idx);
+    else
+      consumeError(idx.takeError());
+  }
+
+  if (!shown && ossIndex) {
+    OssMatchOptions mo;
+    mo.projectFilter = names;
+    mo.embeddingEndpoint = hint.embeddingEndpoint;
+    OssBinaryReport rep = ossIndex->matchBinary(s, mo, cancel);
+    for (const OssLibraryMatch &lm : rep.libraries) {
+      if (lm.matchedFunctions == 0)
+        continue;
+      std::string verdict;
+      for (const std::string &v : lm.topVersions)
+        for (const std::string &fx : fixedVersions) {
+          if (StringRef(v).split('.').first != StringRef(fx).split('.').first)
+            continue;
+          if (compareVersions(v, fx) < 0) {
+            verdict = "below the fixed " + fx;
+            versionVulnerable = true;
+          } else {
+            verdict = "at or above the fixed " + fx;
+            versionFixed = true;
+          }
+        }
+      os << "  OSS index: " << lm.project
+         << (lm.versionRange.empty() ? "" : " " + lm.versionRange)
+         << formatv(" (confidence {0:F2}, {1} matched funcs", lm.confidence,
+                    lm.matchedFunctions)
+         << (lm.discriminatingFunctions
+                 ? ", " + std::to_string(lm.discriminatingFunctions) + " version-discriminating"
+                 : "")
+         << ")" << (verdict.empty() ? "" : "  -> " + verdict) << "\n";
+      evidenceVersions.push_back(json::Object{
+          {"source", "oss_index"},
+          {"project", lm.project},
+          {"version_range", lm.versionRange},
+          {"confidence", lm.confidence},
+          {"matched_functions", int64_t(lm.matchedFunctions)},
+          {"verdict", verdict}});
+      ++shown;
+    }
+  }
   if (!shown)
     os << "  no version string of " << (names.empty() ? std::string("the package") : join(names, "/"))
        << " found\n";
@@ -2003,6 +2054,20 @@ std::string service::matchCve(Session &s, const CveAdvisory &adv,
       }
       cands.insert(callers.begin(), callers.end());
     }
+    if (cands.empty() && ossIndex && !h.function.empty()) {
+      auto hits = ossIndex->findFunctionCandidates(
+          s, names, h.function, 3, cancel, hint.embeddingEndpoint);
+      for (const OssFunctionMatch &m : hits) {
+        std::string desc =
+            formatv("OSS index match for {0} (score {1:F2}, {2}", m.funcName,
+                    m.score, m.method)
+                .str();
+        if (!m.versions.empty())
+          desc += ", versions " + join(m.versions, ",");
+        desc += ")";
+        cands[m.addr] = std::move(desc);
+      }
+    }
     json::Object jh{{"file", h.file}, {"function", h.function}};
     {
       json::Array added, removed, context;
@@ -2158,10 +2223,11 @@ std::string service::matchCve(Session &s, const CveAdvisory &adv,
         if (facts.calls.count(x))
           vulnHits.push_back("call " + x);
       // Guards: proven present is evidence of the fix; missing counts only
-      // where the function was found by its own symbol (else the parameter
-      // registers may belong to a caller with the code inlined).
+      // where the function itself was matched (by symbol or OSS index, not
+      // by string xrefs which may land on a caller with the code inlined).
       std::vector<std::string> missing, unchecked;
-      bool bySymbol = StringRef(how).starts_with("symbol");
+      bool bySymbol = StringRef(how).starts_with("symbol") ||
+                      StringRef(how).starts_with("OSS index match");
       bool guardPresent = false, guardLikely = false, missingSure = false, missingLikely = false;
       // One guard may have several candidate layouts: present if proven
       // under one of them, missing only if missing under all.

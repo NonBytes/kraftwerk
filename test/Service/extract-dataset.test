@@ -1,0 +1,22 @@
+# kraftwerk-extract: stripped-vs-debug dataset extraction (DWARF ELF + PDB PE)
+# and end-to-end verification with scripts/re-model/build_dataset.py.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=x86_64-linux-gnu -O1 -g -shared -fPIC -nostdlib -fno-stack-protector -fvisibility=hidden -fuse-ld=lld %S/../Inputs/debuginfo.c -o %t/x64.so
+# RUN: clang --target=x86_64-pc-windows-msvc -O1 -g -gcodeview -c %S/../Inputs/debuginfo.c -o %t/x64.obj
+# RUN: lld-link /nologo /debug /entry:mainCRTStartup /subsystem:console /nodefaultlib %t/x64.obj /out:%t/x64.exe /pdb:%t/x64.pdb
+
+# Extract from DWARF ELF (masked callees = 1.0, plus IR and typed GT C).
+# RUN: kraftwerk-extract %t/x64.so --project=demo_elf --compiler=clang-O1 --min-ops=1 --mask-callees=1.0 --include-ir --include-gt-c -o %t/elf.jsonl
+# RUN: %python -c "import json, sys; recs={r['gt']['name']: r for r in map(json.loads, open(sys.argv[1]))}; assert 'check' in recs and 'use_scalars' in recs and 'use_local' in recs and 'classify' in recs, recs.keys(); c=recs['check']; assert c['debug_kind']=='dwarf'; assert not c['addr'].startswith('0x0x'); assert 'sub_' in c['stripped_c'] and 'sub_0x' not in c['stripped_c']; assert 'check(' not in c['stripped_c']; assert 'config' not in c['stripped_c']; assert c['gt']['variables'].get('rsi')=='i', c['gt']; assert c['gt']['variable_types'].get('rdi')=='struct config *', c['gt']; assert any('struct config' in s for s in c['gt'].get('structs', [])), c['gt']; assert 'define ' in c.get('stripped_ir', ''); assert 'struct config' in c['gt'].get('typed_c', ''); s=recs['use_scalars']; assert 'touch(' not in s['stripped_c'], s['stripped_c']; assert set(s['gt']['variables'].values()) >= {'i', 'n', 'p'}, s['gt']; l=recs['use_local']; assert set(l['gt']['variables'].values()) >= {'i', 'local'}, l['gt']; cl=recs['classify']; assert set(cl['gt']['variables'].values()) >= {'m', 'p'}, cl['gt']" %t/elf.jsonl
+
+# Extract with --mask-callees=0.0: internal callees stay visible.
+# RUN: kraftwerk-extract %t/x64.so --func=use_scalars --min-ops=1 --mask-callees=0.0 -o %t/unmasked.jsonl
+# RUN: %python -c "import json, sys; r=json.loads(open(sys.argv[1]).readline()); assert 'touch(' in r['stripped_c'], r['stripped_c']" %t/unmasked.jsonl
+
+# Extract from Windows PE + PDB.
+# RUN: kraftwerk-extract %t/x64.exe --pdb=%t/x64.pdb --project=demo_pe --compiler=msvc-O1 --min-ops=1 --mask-callees=1.0 -o %t/pe.jsonl
+# RUN: %python -c "import json, sys; recs={r['gt']['name']: r for r in map(json.loads, open(sys.argv[1]))}; assert 'use_scalars' in recs and 'check' in recs and 'classify' in recs, recs.keys(); c=recs['check']; assert c['debug_kind']=='pdb'; assert c['format']=='pe'; assert c['abi']=='win64'; assert 'check(' not in c['stripped_c']; assert 'i' in c['gt']['variables'].values(), c['gt']; s=recs['use_scalars']; assert set(s['gt']['variables'].values()) >= {'i', 'n', 'p'}, s['gt']; cl=recs['classify']; assert set(cl['gt']['variables'].values()) >= {'m', 'p'}, cl['gt']" %t/pe.jsonl
+
+# Build SFT train/eval split via scripts/re-model/build_dataset.py (strict project holdout).
+# RUN: %python %S/../../scripts/re-model/build_dataset.py %t/elf.jsonl %t/pe.jsonl -o %t/ds --min-ops=1 --eval-projects demo_pe --include-types --include-ir
+# RUN: %python -c "import json, sys; from pathlib import Path; d=Path(sys.argv[1]); st=json.loads((d/'stats.json').read_text()); assert st['train_projects']==['demo_elf'] and st['eval_projects']==['demo_pe'], st; train=[json.loads(l) for l in (d/'train.jsonl').read_text().splitlines() if l.strip()]; evalr=[json.loads(l) for l in (d/'eval_raw.jsonl').read_text().splitlines() if l.strip()]; assert any(e['task']=='naming_vars' for e in train); assert any(e['task']=='type_recovery' for e in train); assert any(e['task']=='naming_ir' for e in train); assert all(r['project']=='demo_pe' for r in evalr) and len(evalr)>=3" %t/ds

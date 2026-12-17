@@ -1,0 +1,13 @@
+# Kraftwerk Studio Local Models Manager & OSS Identify HTTP API
+# (tools/kraftwerk-server/ModelManager.cpp, /api/models/*, /api/oss/identify).
+#
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang -O2 -g -gdwarf-4 -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,minilib_selftest -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/cve/minilib.c -o %t/vuln
+# RUN: llvm-strip -o %t/vuln-stripped %t/vuln
+# RUN: kraftwerk-extract %t/vuln --project minilib --compiler 1.4.1:clang-O2 -o %t/minilib-1.4.1.jsonl
+# RUN: python3 %S/../../scripts/re-model/build_oss_index.py %t/minilib-1.4.1.jsonl -o %t/oss.db --min-ops 4
+# RUN: python3 %S/../Inputs/check-models-api.py kraftwerk-server %t/vuln-stripped %t/oss.db %t/home | FileCheck %s
+#
+# CHECK: STATUS OK: 1 proj, 9 sigs
+# CHECK: OFFLINE BLOCK OK: {{.*}}KRAFTWERK_OFFLINE
+# CHECK: OSS API OK: minilib 1.4.1 renamed:

@@ -1,0 +1,51 @@
+# Multi-version OSS function/version index + CVE.cpp stripped candidate resolution
+# (lib/Service/OssIndex.cpp, lib/Service/CVE.cpp, scripts/re-model/build_oss_index.py).
+#
+# Verifies end-to-end on fully stripped binaries where the patched function
+# (`minilib_parse_header`, CVE-2099-0002) references zero string literals:
+#   1. `oss_identify` distinguishes `minilib 1.4.1` vs `minilib 1.4.2` using
+#      version-discriminating function signatures.
+#   2. `cve_match` without an OSS index cannot locate `minilib_parse_header`.
+#   3. `cve_match` WITH `oss_index` resolves the stripped function address via
+#      OssIndex and feeds it into CVE.cpp's Z3 guard prover to prove
+#      `vulnerable` (1.4.1) vs `patched` (1.4.2).
+#
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang -O2 -g -gdwarf-4 -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,minilib_selftest -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/cve/minilib.c -o %t/vuln
+# RUN: clang -O2 -g -gdwarf-4 -fno-pie -nostdlib -static -fuse-ld=lld -Wl,-e,minilib_selftest -fno-asynchronous-unwind-tables -fno-stack-protector -DMINILIB_FIXED %S/../Inputs/cve/minilib.c -o %t/fixed
+# RUN: llvm-strip -o %t/vuln-stripped %t/vuln
+# RUN: llvm-strip -o %t/fixed-stripped %t/fixed
+#
+# Build a multi-version OSS index containing both 1.4.1 and 1.4.2.
+# RUN: kraftwerk-extract %t/vuln --project minilib --compiler 1.4.1:clang-O2 -o %t/minilib-1.4.1.jsonl
+# RUN: kraftwerk-extract %t/fixed --project minilib --compiler 1.4.2:clang-O2 -o %t/minilib-1.4.2.jsonl
+# RUN: python3 %S/../../scripts/re-model/build_oss_index.py %t/minilib-1.4.1.jsonl %t/minilib-1.4.2.jsonl -o %t/oss.db --min-ops 4
+#
+# 1. Version-discriminating OSS identification on stripped 1.4.1 and 1.4.2 binaries.
+# RUN: kraftwerk-server %t/vuln-stripped --tool=oss_identify --tool-args='{"index_path":"%t/oss.db","min_score":0.65}' | FileCheck %s --check-prefix=IDENT141
+# IDENT141: OSS library identification
+# IDENT141: minilib 1.4.1
+# IDENT141: version-discriminating
+# IDENT141: minilib::minilib_parse_header
+#
+# RUN: kraftwerk-server %t/fixed-stripped --tool=oss_identify --tool-args='{"index_path":"%t/oss.db","min_score":0.65}' | FileCheck %s --check-prefix=IDENT142
+# IDENT142: OSS library identification
+# IDENT142: minilib 1.4.2
+# IDENT142: version-discriminating
+# IDENT142: minilib::minilib_parse_header
+#
+# 2. Baseline CVE-2099-0002 on stripped binary WITHOUT oss_index: cannot locate stringless function.
+# RUN: kraftwerk-server %t/vuln-stripped --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory2.json","patch_file":"%S/../Inputs/cve/fix2.patch"}' | FileCheck %s --check-prefix=NOINDEX
+# NOINDEX: not found in the binary (no symbol; none of its strings is referenced)
+#
+# 3. CVE-2099-0002 on stripped 1.4.1 WITH oss_index -> Z3 proves vulnerable!
+# RUN: kraftwerk-server %t/vuln-stripped --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory2.json","patch_file":"%S/../Inputs/cve/fix2.patch","oss_index":"%t/oss.db"}' | FileCheck %s --check-prefix=OSSVULN
+# OSSVULN: (OSS index match for minilib_parse_header
+# OSSVULN: fix missing: guard `n > 16`
+# OSSVULN: verdict: vulnerable
+#
+# 4. CVE-2099-0002 on stripped 1.4.2 WITH oss_index -> Z3 proves patched!
+# RUN: kraftwerk-server %t/fixed-stripped --tool=cve_match --tool-args='{"advisory_file":"%S/../Inputs/cve/advisory2.json","patch_file":"%S/../Inputs/cve/fix2.patch","oss_index":"%t/oss.db"}' | FileCheck %s --check-prefix=OSSFIXED
+# OSSFIXED: (OSS index match for minilib_parse_header
+# OSSFIXED: guard `n > 16`: a branch exits early for every such value, proven at 0x
+# OSSFIXED: verdict: patched

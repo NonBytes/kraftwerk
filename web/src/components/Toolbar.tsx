@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { COPYRIGHT, Logo } from './Logo';
 import { api, type RecentFile } from '../api';
 import { PANES, showPane, resetLayout } from '../App';
-import { cancelAnalysis, cancelLiftAll, clearLiftCache, liftAllPercent, liftAllPhase, loadSession, setStatus, startAnalysis, startLiftAll } from '../store';
+import { cancelAnalysis, cancelLiftAll, clearLiftCache, liftAllPercent, liftAllPhase, loadSession, refreshModelsStatus, setStatus, startAnalysis, startLiftAll } from '../store';
 import { THEMES, applyTheme, cancelLift, goBack, goForward, liftCurrent, setLiftOptions, setState, useStore } from '../store';
 
 export function Toolbar() {
@@ -28,8 +28,10 @@ export function Toolbar() {
   const [deobfOpen, setDeobfOpen] = useState(false);
   const deobfRef = useRef<HTMLDivElement>(null);
   const liftAll = useStore((s) => s.liftAll);
+  const modelsStatus = useStore((s) => s.modelsStatus);
   const [analyzeOpen, setAnalyzeOpen] = useState(false);
   const analyzeRef = useRef<HTMLDivElement>(null);
+  useEffect(() => { void refreshModelsStatus(); }, []);
   useEffect(() => {
     if (!analyzeOpen) return;
     const onDown = (e: MouseEvent) => {
@@ -225,6 +227,13 @@ export function Toolbar() {
           {THEMES.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
         </select>
       </label>
+      <button className="btn" onClick={() => setState({ dialog: { kind: 'models' } })}
+              title={modelsStatus
+                ? `Local AI & Models — Model A: ${modelsStatus.llm.reachable ? 'ready' : 'stopped'} · Model B: ${modelsStatus.embed.reachable ? 'ready' : 'stopped'} · OSS index: ${modelsStatus.ossIndex.exists ? `${modelsStatus.ossIndex.projects ?? 0} libs` : 'not found'}`
+                : 'Configure, download and launch local Model A / Model B servers and OSS index'}>
+        <span style={{ color: modelsStatus?.llm.reachable ? 'var(--ok)' : modelsStatus?.llm.loading ? 'var(--warn)' : 'var(--fg-dim)' }}>●</span>{' '}
+        Models…
+      </button>
       <button className="btn" onClick={() => setState({ dialog: { kind: 'settings' } })}
               title="Appearance, fonts and Studio settings">Settings…</button>
     </div>
