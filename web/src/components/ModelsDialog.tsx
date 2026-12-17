@@ -182,7 +182,23 @@ export function ModelsDialog() {
       </div>
 
       {!st || !cfg ? (
-        <div className="progress"><div className="spinner" /> Loading model manager…</div>
+        err ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div className="warn">Failed to load model manager: {err}</div>
+            {err.includes('404') && (
+              <div style={{ fontSize: 12, color: 'var(--fg-dim)' }}>
+                The running <code>kraftwerk-server</code> binary does not expose <code>/api/models/status</code> yet — rebuild and restart <code>kraftwerk-server</code>.
+              </div>
+            )}
+            <div>
+              <button className="btn small" onClick={() => { setErr(''); void load(true, true); }}>
+                Retry
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="progress"><div className="spinner" /> Loading model manager…</div>
+        )
       ) : (
         <>
           {/* Shared runtime settings */}
