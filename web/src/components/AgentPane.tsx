@@ -388,7 +388,7 @@ function NamingPanel({ dex }: { dex: boolean }) {
         </span>
         <span style={{ flex: 1 }} />
         {n.running
-          ? <button className="btn small" onClick={() => api.stopNaming().then(pollNaming)}>Stop</button>
+          ? <button className="btn small" onClick={() => api.stopNaming().then(() => pollNaming())}>Stop</button>
           : <button className="btn small" onClick={() => setState({ naming: null })}>Close</button>}
         <button className="btn small ghost" onClick={() => setOpen(!open)}>{open ? '▾' : '▸'}</button>
       </div>

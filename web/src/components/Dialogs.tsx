@@ -320,7 +320,7 @@ function NameAllJsDialog() {
     try {
       await api.nameAll({ onlyUnnamed: true, onlyObfuscated, comments, variables, maxFunctions, parallel: 1, minConfidence });
       close();
-      pollNaming();
+      pollNaming(true);
     } catch (e: any) { setErr(String(e.message ?? e)); }
   };
   return (
@@ -374,7 +374,7 @@ function NameAllDialog() {
         ? { onlyUnnamed, comments, variables, maxFunctions: 0, parallel, minConfidence, functions: [...selected] }
         : { onlyUnnamed, comments, variables, maxFunctions, parallel, minConfidence });
       close();
-      pollNaming();
+      pollNaming(true);
     } catch (e: any) { setErr(String(e.message ?? e)); }
   };
   return (
@@ -424,7 +424,7 @@ function NameAllDexDialog() {
     try {
       await api.nameAll({ onlyUnnamed, onlyObfuscated, classes, methods, comments, maxFunctions, parallel, minConfidence });
       close();
-      pollNaming();
+      pollNaming(true);
     } catch (e: any) { setErr(String(e.message ?? e)); }
   };
   return (

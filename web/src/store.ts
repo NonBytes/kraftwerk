@@ -891,23 +891,43 @@ let lastRenamed = -1;
 let lastNamingDone = -1;
 let namingListRefreshed = 0;
 const namingSeen = new Set<string>();
+const namingVarsSeen = new Set<string>();
 
-/** Polls the agent's naming job; refreshes names as they arrive. */
-export function pollNaming() {
+/** Polls the agent's naming job; refreshes names and pseudo-C variables as they arrive. */
+export function pollNaming(freshStart = false) {
   window.clearTimeout(namingTimer);
+  if (freshStart) {
+    lastRenamed = -1;
+    lastNamingDone = -1;
+    namingSeen.clear();
+    namingVarsSeen.clear();
+  }
   api.naming().then(async (n) => {
     setState({ naming: n });
     const native = !getState().session?.kind;
+    let sawFreshName = false;
+    let sawFreshVars = false;
     // Each result as it comes: its name goes into the function list and the
     // names at once (from the job's log), then the shown lift is reloaded.
     if (native && n.log) {
       const fresh = new Map<string, string>();
       for (const e of n.log) {
-        if (!e.addr || !e.name || e.skipped || e.kept || e.error) continue;
-        const key = `${e.addr}=${e.name}`;
-        if (namingSeen.has(key)) continue;
-        namingSeen.add(key);
-        fresh.set(big(e.addr).toString(), e.name);
+        if (!e.addr || e.skipped || e.error) continue;
+        if (e.name && !e.kept) {
+          const key = `${e.addr}=${e.name}`;
+          if (!namingSeen.has(key)) {
+            namingSeen.add(key);
+            fresh.set(big(e.addr).toString(), e.name);
+            sawFreshName = true;
+          }
+        }
+        if ((e.variables ?? 0) > 0) {
+          const vkey = `${e.addr}:${e.variables}`;
+          if (!namingVarsSeen.has(vkey)) {
+            namingVarsSeen.add(vkey);
+            sawFreshVars = true;
+          }
+        }
       }
       if (fresh.size) {
         setState((st) => {
@@ -924,9 +944,11 @@ export function pollNaming() {
         });
       }
     }
-    const changed = (n.renamed ?? 0) + (n.variables ?? 0) !== lastRenamed || (n.done ?? 0) !== lastNamingDone;
+    const changed = sawFreshName || sawFreshVars ||
+      (n.renamed ?? 0) + (n.variables ?? 0) !== lastRenamed ||
+      (n.done ?? 0) !== lastNamingDone;
     if (changed) {
-      const varsChanged = (n.variables ?? 0) + (n.renamed ?? 0) !== lastRenamed;
+      const varsChanged = sawFreshVars || sawFreshName || (n.variables ?? 0) + (n.renamed ?? 0) !== lastRenamed;
       lastRenamed = (n.renamed ?? 0) + (n.variables ?? 0);
       lastNamingDone = n.done ?? 0;
       if (getState().session?.kind === 'js') {
@@ -936,7 +958,7 @@ export function pollNaming() {
       } else {
         // comments and the server's view of the names; the lift right away
         const reloaded = await refreshAnnotations();
-        if (!reloaded && varsChanged) reloadLift(); // variables named in the shown lift
+        if (!reloaded && varsChanged) reloadLift(); // variables/names updated in the shown lift
         // the whole list (tags, sizes) and signatures less often
         if (!n.running || Date.now() - namingListRefreshed > 3000) {
           namingListRefreshed = Date.now();
@@ -945,7 +967,7 @@ export function pollNaming() {
         }
       }
     }
-    if (n.running) namingTimer = window.setTimeout(pollNaming, 400);
+    if (n.running) namingTimer = window.setTimeout(() => pollNaming(false), 400);
     else if (n.phase) setStatus(`naming ${n.phase}: ${n.renamed} renamed${n.variables ? `, ${n.variables} variables named` : ''}, ${n.failed} failed, ${n.skipped} skipped of ${n.total}${n.error ? ' — ' + n.error : ''}`);
   }).catch(() => {});
 }

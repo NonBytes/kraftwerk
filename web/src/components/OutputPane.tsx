@@ -374,7 +374,7 @@ export function OutputPane() {
                 functions: [hex(lift.addr)],
               }).then(() => {
                 setStatus(`Naming ${shownName(displayName(lift.addr))} with AI…`);
-                pollNaming();
+                pollNaming(true);
               }).catch((e: any) => setStatus(String(e.message ?? e)));
             }}
           >
