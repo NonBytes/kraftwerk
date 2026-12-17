@@ -20,8 +20,8 @@
 # BODY: vsnprintf(rdi, rsi, rdx,
 # RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"open_lib","view":"c"}' | FileCheck %s --check-prefix=CALL
 # CALL: void *open_lib(uint64_t rdi, uint64_t rsi) {
-# CALL-NEXT: snprintf_chk(&g_buf, 0xff, 0x{{[0-9a-f]+}}, rdi == 0 ? 0x{{[0-9a-f]+}} : rdi, rsi & 0xffffffff);
+# CALL-NEXT: snprintf_chk(&g_buf, 0xff, "%s.so.%d", rdi == 0 ? "libdefault" : rdi, rsi & 0xffffffff);
 # RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"report_twice","view":"c"}' | FileCheck %s --check-prefix=FP
 # FP: uint64_t report_twice(uint64_t rdi, unsigned __int128 xmm0) {
-# FP-NEXT: log_value(0x{{[0-9a-f]+}}, rdi, xmm0);
+# FP-NEXT: log_value("%s=%f", rdi, xmm0);
 # FP-NEXT: log_value(0x{{[0-9a-f]+}}, rdi);

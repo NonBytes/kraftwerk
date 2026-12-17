@@ -4,6 +4,7 @@
 # RUN: %python %S/../Inputs/make-crypto-c.py %t.c
 # RUN: clang -O2 -fPIC -nostdlib -shared -fno-asynchronous-unwind-tables %t.c -o %t.so
 # RUN: llvm-objcopy --strip-unneeded %t.so
+# RUN: rm -f %t.so.kraftwerk.db
 
 # RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"use_sbox","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=SBOX
 # SBOX: aes_sbox[

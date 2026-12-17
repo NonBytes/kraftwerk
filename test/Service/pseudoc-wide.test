@@ -10,6 +10,6 @@
 # CMPZ-NOT: UNSUPPORTED
 # CMPZ: == 0 ? 0xff : 0
 # RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"caller","view":"c"}' | FileCheck %s --check-prefix=CALLER
-# CALLER: caller(uint64_t rdi, uint64_t rsi, uint64_t rdx) {
+# CALLER: caller(uint64_t rdi, uint64_t rsi, uint8_t *rdx) {
 # CALLER: = aligned({{.*}} + 1));
 # CALLER-NOT: xmm0

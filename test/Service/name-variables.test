@@ -31,7 +31,7 @@
 # KEEP: minilib_write (2 variables)
 # KEEP: 0 renamed, {{[1-9][0-9]*}} variables named
 # RUN: kraftwerk-server %t/full --tool=lift --tool-args='{"addr":"minilib_write","view":"c"}' | FileCheck %s --check-prefix=KEEP-SHOWN
-# KEEP-SHOWN: uint64_t minilib_write(uint64_t first_arg, uint64_t second_arg, uint64_t rdx) {
+# KEEP-SHOWN: uint64_t minilib_write(uint64_t first_arg, uint8_t *second_arg, uint64_t rdx) {
 #
 # Nothing to name (every function named, variables off): said at once.
 # RUN: rm -f %t/full.kraftwerk.db

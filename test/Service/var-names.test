@@ -16,9 +16,9 @@
 # the declarations and the uses; the optimized IR names its values the
 # same way (the mach view keeps the register names).
 # RUN: kraftwerk-server %t/m --tool=lift --tool-args='{"addr":"minilib_write","view":"c"}' | FileCheck %s --check-prefix=SHOWN
-# SHOWN: minilib_write(uint64_t b, uint64_t src, uint64_t n) {
+# SHOWN: minilib_write(uint64_t b, uint8_t *src, uint64_t n) {
 # SHOWN: end
-# SHOWN: end = {{.*}} + {{.*}};
+# SHOWN: end = {{.*}};
 # SHOWN-NOT: rdi
 # RUN: kraftwerk-server %t/m --tool=lift --tool-args='{"addr":"minilib_write","view":"llvm_o2"}' | FileCheck %s --check-prefix=IR
 # IR: @minilib_write(i64 %b, i64 %src, i64 %n)
@@ -37,11 +37,11 @@
 # AGAIN-DAG: b -> buf
 # AGAIN-DAG: n -> rdx (the printer's name)
 # RUN: kraftwerk-server %t/m --tool=lift --tool-args='{"addr":"minilib_write","view":"c"}' | FileCheck %s --check-prefix=AGAIN-SHOWN
-# AGAIN-SHOWN: minilib_write(uint64_t buf, uint64_t src, uint64_t rdx) {
+# AGAIN-SHOWN: minilib_write(uint64_t buf, uint8_t *src, uint64_t rdx) {
 #
 # Studio passes the pseudo C it shows (its own lift options): checked
 # against that text, mapped back to the printer's names.
 # RUN: kraftwerk-server %t/m --tool=rename_variables --tool-args='{"addr":"minilib_write","names":{"src":"source"},"pseudo":"uint64_t minilib_write(uint64_t buf, uint64_t src, uint64_t rdx) {\n    uint64_t end;\n    end = buf + src;\n    return end;\n}\n"}' | FileCheck %s --check-prefix=SHOWNTEXT
 # SHOWNTEXT: src -> source
 # RUN: kraftwerk-server %t/m --tool=lift --tool-args='{"addr":"minilib_write","view":"c"}' | FileCheck %s --check-prefix=SHOWNTEXT2
-# SHOWNTEXT2: minilib_write(uint64_t buf, uint64_t source, uint64_t rdx) {
+# SHOWNTEXT2: minilib_write(uint64_t buf, uint8_t *source, uint64_t rdx) {

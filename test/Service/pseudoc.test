@@ -60,9 +60,9 @@
 # ZERO: return (rdi & 0xff) * 3;
 # RUN: kraftwerk-server %t.disguise --tool=lift --tool-args='{"addr":"is_zero_in_disguise","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=ISZERO
 # ISZERO-NOT: fshl
-# ISZERO: *(uint8_t *)rdi == 0 ? rsi : rdx
+# ISZERO: rdi[0] == 0 ? rsi : rdx
 # RUN: kraftwerk-server %t.disguise --tool=lift --tool-args='{"addr":"split_sext","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=SEXT
-# SEXT: return (uint64_t)(int64_t)(int8_t)*(uint8_t *)rdi - 48;
+# SEXT: return (uint64_t)(int64_t)(int8_t)rdi[0] - 48;
 
 # Saturating and bit-count intrinsics print as small helpers, not
 # UNSUPPORTED(...): llvm.usub.sat / llvm.uadd.sat from compare-and-select

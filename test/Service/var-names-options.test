@@ -4,10 +4,10 @@
 # RUN: rm -rf %t && mkdir -p %t
 # RUN: clang --target=x86_64-linux-gnu -O1 -shared -fPIC -nostdlib -fno-stack-protector -fuse-ld=lld %S/../Inputs/mba-temps.c -o %t/m.so
 # RUN: kraftwerk-server %t/m.so --tool=lift --tool-args='{"addr":"shift2","view":"c","mba":true}' | FileCheck %s --check-prefix=RAW
-# RAW: t1 = *(uint64_t *)rdx;
+# RAW: t1 = rdx[0];
 # RAW: t2 = rsi * rdi - t1
 # RUN: kraftwerk-server %t/m.so --tool=rename_variables --tool-args='{"addr":"shift2","names":{"t1":"first","t2":"sum"},"mba":true}' | FileCheck %s --check-prefix=REN
 # REN: t1 -> first
 # RUN: kraftwerk-server %t/m.so --tool=lift --tool-args='{"addr":"shift2","view":"c","mba":true}' | FileCheck %s --check-prefix=MBA
-# MBA: first = *(uint64_t *)rdx;
+# MBA: first = rdx[0];
 # MBA: sum = rsi * rdi - first

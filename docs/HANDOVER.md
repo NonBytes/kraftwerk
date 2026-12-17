@@ -726,6 +726,12 @@ J3 step 2: proxy objects, unflattening, dead branches
 (checked on the node_modules corpus). Next: self-defending, eval
 unpacking, Studio view.
 
+## Snapshot null folds, suite back to green (2026-12-17)
+
+- A snapshot lift collapsed to `__builtin_unreachable()` when a writable global that is zero in the file is dereferenced (fixed in 73909de); stored lifts from before kept serving the bad C because the format was not bumped. Lift format 25. Bump `kLiftFormat` with every fix that changes lift output.
+- Strings at a data address print as literals also when the global is named after a symbol (a function's `static const char path[]` printed as `&string_end_ptr_path`); `StringLiteral` in PseudoC.cpp no longer requires the `g_` prefix (lift format 26).
+- Test suite: `%clang`, `%kraftwerk_server`, `%kraftwerk_clr` substitutions and `kraftwerk-clr` as a tool in lit.cfg.py (six tests could not run); `crypto-tables.test` removes its project database (passed only on a clean build dir); `clr-basic.test` builds its assembly with the .NET SDK (`REQUIRES: dotnet-sdk`, unsupported here); expectations updated for pointer-typed parameters, `table[i]` and string literals in calls (each output checked against the source). `check-kraftwerk`: 212 passed, 18 unsupported.
+
 ## Project directory and the Lean ring route (2026-12-08, after the Lean commit)
 
 - Project databases (`*.kraftwerk.db`, all session kinds) and APK native-library extractions no longer go next to the opened file: `Service/ProjectPaths.h` puts them in a per-user directory (`$XDG_DATA_HOME/kraftwerk/projects`, macOS `~/Library/Application Support/kraftwerk/projects`, Windows `%LOCALAPPDATA%\kraftwerk\projects`) as `NAME-HASH.kraftwerk.db` (hash of the absolute path). An existing `FILE.kraftwerk.db` next to the file is still used. `kraftwerk-server --project-dir=DIR|beside`, `$KRAFTWERK_PROJECT_DIR`; lit sets it to `beside` so tests keep writing `%t.kraftwerk.db`. Test `test/Service/project-dir.test`.

@@ -8,7 +8,7 @@
 # RUN: python3 %S/../../scripts/re-model/build_oss_index.py %t/minilib-1.4.1.jsonl -o %t/oss.db --min-ops 4
 # RUN: python3 %S/../Inputs/check-models-api.py kraftwerk-server %t/vuln-stripped %t/oss.db %t/home | FileCheck %s
 #
-# CHECK: STATUS OK: 1 proj, 9 sigs
+# CHECK: STATUS OK: 1 proj, 10 sigs
 # CHECK: OFFLINE BLOCK OK: {{.*}}KRAFTWERK_OFFLINE
 # CHECK: OSS API OK: minilib 1.4.1 renamed:
 # CHECK: FS LIST OK:

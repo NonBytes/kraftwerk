@@ -1872,9 +1872,8 @@ class Printer {
         return std::nullopt;
       addr = ci->getZExtValue();
     } else if (auto *gv = llvm::dyn_cast<llvm::GlobalVariable>(v)) {
-      // Auto-named global (&g_<addr>) whose address points to a string.
-      if (!gv->getName().starts_with("g_"))
-        return std::nullopt;
+      // A global at a data address (&g_<addr>, or named after a symbol such
+      // as a function's static string) whose address points to a string.
       if (auto *md = gv->getMetadata("kraftwerk.data_addr"); md && md->getNumOperands() == 1)
         if (auto *cm = llvm::dyn_cast<llvm::ConstantAsMetadata>(md->getOperand(0)))
           if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(cm->getValue()))

@@ -17,7 +17,7 @@ llvm_config.use_default_substitutions()
 
 tool_dirs = [os.path.join(config.kraftwerk_obj_root, "bin"), config.llvm_tools_dir]
 llvm_config.with_environment("PATH", config.llvm_tools_dir, append_path=True)
-llvm_config.add_tool_substitutions(["kraftwerk-opt", "kraftwerk-flagcheck", "kraftwerk-lift", "kraftwerk-difftest", "kraftwerk-server", "kraftwerk-dex", "kraftwerk-java", "kraftwerk-js", "kraftwerk-wasm", "kraftwerk-model", "kraftwerk-ir2c", "kraftwerk-extract"], tool_dirs)
+llvm_config.add_tool_substitutions(["kraftwerk-opt", "kraftwerk-flagcheck", "kraftwerk-lift", "kraftwerk-difftest", "kraftwerk-server", "kraftwerk-dex", "kraftwerk-java", "kraftwerk-js", "kraftwerk-wasm", "kraftwerk-model", "kraftwerk-ir2c", "kraftwerk-extract", "kraftwerk-clr"], tool_dirs)
 
 # Android/JVM tools for the DEX tests: javac, d8 and dexdump from the SDK
 # build tools ($ANDROID_HOME or ~/Android/Sdk), java and the JNI headers.
@@ -79,6 +79,16 @@ if shutil.which("clang") and shutil.which("wasm-ld"):
     config.substitutions.append(
         ("%clang-wasm", "clang --target=wasm32 -O2 -nostdlib -Wl,--no-entry -Wl,--export-all"))
 config.substitutions.append(("%wasm-difftest", os.path.join(repo_root, "utils", "kraftwerk-wasm-difftest")))
+# .NET tests build their assemblies with the SDK (`dotnet --list-sdks` lists one).
+def have_dotnet_sdk():
+    import subprocess
+    if not shutil.which("dotnet"):
+        return False
+    r = subprocess.run(["dotnet", "--list-sdks"], capture_output=True, text=True)
+    return r.returncode == 0 and r.stdout.strip() != ""
+
+if have_dotnet_sdk():
+    config.available_features.add("dotnet-sdk")
 if shutil.which("java") and shutil.which("javac") and shutil.which("clang"):
     config.available_features.add("jvm")
 android_jars = sorted(glob.glob(os.path.join(os.environ.get("HOME", ""), "Android", "Sdk", "platforms", "android-*", "android.jar")))
@@ -222,3 +232,12 @@ if shutil.which("qemu-riscv64"):
     config.available_features.add("qemu-riscv64")
 if shutil.which("qemu-riscv32"):
     config.available_features.add("qemu-riscv32")
+
+# Plain clang for tests that spell it %clang. Appended last: lit applies
+# substitutions in order, so the longer %clang-a64, %clang-neon, ... above
+# are replaced first.
+config.substitutions.append(("%clang", "clang"))
+# Some tests spell the tools %kraftwerk_server, %kraftwerk_clr.
+bin_dir = os.path.join(config.kraftwerk_obj_root, "bin")
+config.substitutions.append(("%kraftwerk_server", os.path.join(bin_dir, "kraftwerk-server")))
+config.substitutions.append(("%kraftwerk_clr", os.path.join(bin_dir, "kraftwerk-clr")))

@@ -11,5 +11,5 @@
 # CALLER: open_named: i64 (rdi){{$}}
 # RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"open_named","view":"c"}' | FileCheck %s --check-prefix=C
 # C: void *open_named(uint64_t rdi) {
-# C-NEXT: copy_chk(&g_path, 0xff, rdi == 0 ? 0x{{[0-9a-f]+}} : rdi);
+# C-NEXT: copy_chk(&g_path, 0xff, rdi == 0 ? "libdefault.so" : rdi);
 # C-NEXT: dlopen(&g_path, RTLD_LAZY | RTLD_GLOBAL);

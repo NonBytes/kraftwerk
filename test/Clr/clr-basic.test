@@ -1,3 +1,8 @@
+// Builds test/Inputs/clr-sample with the .NET SDK (net10.0).
+// REQUIRES: dotnet-sdk
+// RUN: rm -rf %t.dir && mkdir -p %t.dir && cp %S/../Inputs/clr-sample/Sample.cs %S/../Inputs/clr-sample/Sample.csproj %t.dir/
+// RUN: dotnet build %t.dir/Sample.csproj -c Release -o %t.dir/out --nologo -v q
+// RUN: cp %t.dir/out/Sample.dll %t.dll
 // RUN: %kraftwerk_clr %t.dll list | FileCheck %s --check-prefix=LIST
 // RUN: %kraftwerk_clr %t.dll il SumTo | FileCheck %s --check-prefix=IL
 // RUN: %kraftwerk_clr %t.dll decompile SumTo | FileCheck %s --check-prefix=CSHARP
