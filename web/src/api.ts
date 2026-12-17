@@ -282,7 +282,7 @@ export interface ModelsStatus {
   llamaServerFound: boolean;
   llamaServerBinResolved: string;
   config: ModelsConfig;
-  gpus: { id: string; label: string }[];
+  gpus: { id: string; backend?: string; label: string; totalMiB?: number; freeMiB?: number }[];
   localFiles: { path: string; name: string; sizeBytes: number }[];
   ossIndex: OssIndexInfo;
   llm: ManagedSlotStatus;

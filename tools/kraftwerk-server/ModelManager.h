@@ -121,8 +121,17 @@ private:
     int64_t curlPid = 0;
   };
 
+  struct GpuDevice {
+    std::string backend; // "Vulkan", "ROCm", "CUDA"
+    std::string id;      // "0", "1", ...
+    std::string label;   // full --list-devices line
+    uint64_t totalMiB = 0;
+    uint64_t freeMiB = 0;
+  };
+
   std::string resolveLlamaBinLocked() const;
   std::vector<llvm::json::Object> probeGpusLocked(bool force);
+  const GpuDevice *bestGpuLocked() const;
   bool isPidAlive(int64_t pid) const;
   void reapIfDeadLocked(ManagedSlot &slot);
   static bool probeHealth(unsigned port, std::string *statusOut = nullptr);
@@ -137,7 +146,7 @@ private:
   ManagedSlot llmSlot_;
   ManagedSlot embedSlot_;
   bool gpusProbed_ = false;
-  std::vector<std::pair<std::string, std::string>> cachedGpus_;
+  std::vector<GpuDevice> cachedGpus_;
   DownloadState dl_;
 };
 

@@ -19,6 +19,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <thread>
@@ -272,6 +273,32 @@ std::string ModelManager::resolveLlamaBinLocked() const {
 }
 
 std::vector<json::Object> ModelManager::probeGpusLocked(bool force) {
+  auto parseMiB = [](StringRef s) -> std::pair<uint64_t, uint64_t> {
+    // Parse trailing "(24560 MiB, 24509 MiB free)" if present.
+    size_t lp = s.rfind('(');
+    size_t rp = s.rfind(')');
+    if (lp == StringRef::npos || rp == StringRef::npos || rp <= lp)
+      return {0, 0};
+    StringRef inner = s.slice(lp + 1, rp);
+    auto extractNumBefore = [](StringRef seg) -> uint64_t {
+      size_t pos = seg.find("MiB");
+      if (pos == StringRef::npos)
+        return 0;
+      StringRef num = seg.take_front(pos).trim();
+      size_t start = num.size();
+      while (start > 0 && std::isdigit(static_cast<unsigned char>(num[start - 1])))
+        --start;
+      uint64_t v = 0;
+      if (num.drop_front(start).getAsInteger(10, v))
+        return 0;
+      return v;
+    };
+    auto [first, second] = inner.split(',');
+    uint64_t total = extractNumBefore(first);
+    uint64_t freeMem = second.empty() ? total : extractNumBefore(second);
+    return {total, freeMem};
+  };
+
   if (!gpusProbed_ || force) {
     cachedGpus_.clear();
     gpusProbed_ = true;
@@ -283,27 +310,50 @@ std::vector<json::Object> ModelManager::probeGpusLocked(bool force) {
         auto [line, next] = rest.split('\n');
         rest = next;
         line = line.trim();
-        // Matches lines like: "Vulkan0: AMD Radeon RX 7900 XTX (...)"
+        // Matches lines like: "Vulkan1: AMD Radeon RX 7900 XTX (RADV NAVI31) (24560 MiB, 24509 MiB free)"
         if (line.starts_with("Vulkan") || line.starts_with("ROCm") ||
             line.starts_with("CUDA")) {
           auto [dev, desc] = line.split(':');
-          StringRef idx;
-          if (dev.starts_with("Vulkan"))
+          StringRef backend, idx;
+          if (dev.starts_with("Vulkan")) {
+            backend = "Vulkan";
             idx = dev.drop_front(6);
-          else if (dev.starts_with("ROCm"))
+          } else if (dev.starts_with("ROCm")) {
+            backend = "ROCm";
             idx = dev.drop_front(4);
-          else if (dev.starts_with("CUDA"))
+          } else if (dev.starts_with("CUDA")) {
+            backend = "CUDA";
             idx = dev.drop_front(4);
-          if (!idx.empty())
-            cachedGpus_.push_back({idx.str(), line.str()});
+          }
+          if (!idx.empty()) {
+            auto [totalMiB, freeMiB] = parseMiB(line);
+            cachedGpus_.push_back(GpuDevice{backend.str(), idx.str(),
+                                            line.str(), totalMiB, freeMiB});
+          }
         }
       }
     }
   }
   std::vector<json::Object> arr;
-  for (const auto &[id, label] : cachedGpus_)
-    arr.push_back(json::Object{{"id", id}, {"label", label}});
+  for (const GpuDevice &g : cachedGpus_)
+    arr.push_back(json::Object{
+        {"id", g.id},
+        {"backend", g.backend},
+        {"label", g.label},
+        {"totalMiB", int64_t(g.totalMiB)},
+        {"freeMiB", int64_t(g.freeMiB)},
+    });
   return arr;
+}
+
+const ModelManager::GpuDevice *ModelManager::bestGpuLocked() const {
+  const GpuDevice *best = nullptr;
+  for (const GpuDevice &g : cachedGpus_) {
+    if (!best || g.freeMiB > best->freeMiB ||
+        (g.freeMiB == best->freeMiB && g.totalMiB > best->totalMiB))
+      best = &g;
+  }
+  return best;
 }
 
 bool ModelManager::isPidAlive(int64_t pid) const {
@@ -323,8 +373,42 @@ bool ModelManager::isPidAlive(int64_t pid) const {
 void ModelManager::reapIfDeadLocked(ManagedSlot &slot) {
   if (slot.pid <= 0)
     return;
-  if (!isPidAlive(slot.pid))
-    slot.pid = 0;
+#ifndef _WIN32
+  int status = 0;
+  pid_t r = waitpid(static_cast<pid_t>(slot.pid), &status, WNOHANG);
+  bool dead = false;
+  std::string exitNote;
+  if (r == static_cast<pid_t>(slot.pid)) {
+    dead = true;
+    if (WIFEXITED(status))
+      exitNote = "llama-server exited with code " + std::to_string(WEXITSTATUS(status));
+    else if (WIFSIGNALED(status))
+      exitNote = "llama-server killed by signal " + std::to_string(WTERMSIG(status));
+  } else if (kill(static_cast<pid_t>(slot.pid), 0) != 0) {
+    dead = true;
+    exitNote = "llama-server exited unexpectedly";
+  }
+  if (!dead)
+    return;
+  slot.pid = 0;
+  if (slot.lastError.empty()) {
+    std::string tail = readLogTail(slot.logPath, 4000);
+    std::string bestLine;
+    StringRef rest(tail);
+    while (!rest.empty()) {
+      auto [line, next] = rest.split('\n');
+      rest = next;
+      line = line.trim();
+      if (line.contains("ErrorOutOfDeviceMemory") ||
+          line.contains("failed to allocate") ||
+          line.contains("failed to create context") ||
+          line.contains("failed to load") ||
+          line.contains("exiting due to"))
+        bestLine = line.str();
+    }
+    slot.lastError = bestLine.empty() ? exitNote : (exitNote + ": " + bestLine);
+  }
+#endif
 }
 
 bool ModelManager::probeHealth(unsigned port, std::string *statusOut) {
@@ -526,6 +610,25 @@ std::string ModelManager::startSlot(StringRef slotName,
   if (bin.empty())
     return "llama-server not found (set llama-server path in Models settings or add it to PATH)";
 
+  // Ensure GPU devices are known so multi-GPU "Auto" pins to the largest-VRAM
+  // GPU instead of splitting onto a small display card and OOMing.
+  probeGpusLocked(false);
+  std::string chosenGpuId = cfg_.gpuDevice;
+  std::string chosenBackend = "Vulkan";
+  if (chosenGpuId.empty() && cachedGpus_.size() > 1) {
+    if (const GpuDevice *best = bestGpuLocked()) {
+      chosenGpuId = best->id;
+      chosenBackend = best->backend;
+    }
+  } else if (!chosenGpuId.empty()) {
+    for (const GpuDevice &gd : cachedGpus_) {
+      if (gd.id == chosenGpuId) {
+        chosenBackend = gd.backend;
+        break;
+      }
+    }
+  }
+
   std::string modelPath = isLlm ? cfg_.llmModel : cfg_.embedModel;
   if (modelPath.empty() || !sys::fs::exists(modelPath))
     return "GGUF model file not found: '" + modelPath + "'";
@@ -566,11 +669,11 @@ std::string ModelManager::startSlot(StringRef slotName,
     args.push_back("--pooling");
     args.push_back("last");
     args.push_back("--ctx-size");
-    args.push_back("32768");
+    args.push_back("16384");
     args.push_back("--batch-size");
-    args.push_back("16384");
+    args.push_back("8192");
     args.push_back("--ubatch-size");
-    args.push_back("16384");
+    args.push_back("8192");
     args.push_back("--parallel");
     args.push_back("1");
   }
@@ -598,8 +701,14 @@ std::string ModelManager::startSlot(StringRef slotName,
     ::dup2(fd, STDERR_FILENO);
     if (fd > 2)
       ::close(fd);
-    if (!cfg_.gpuDevice.empty())
-      ::setenv("GGML_VK_VISIBLE_DEVICES", cfg_.gpuDevice.c_str(), 1);
+    if (!chosenGpuId.empty()) {
+      const char *envVar = "GGML_VK_VISIBLE_DEVICES";
+      if (chosenBackend == "ROCm")
+        envVar = "HIP_VISIBLE_DEVICES";
+      else if (chosenBackend == "CUDA")
+        envVar = "CUDA_VISIBLE_DEVICES";
+      ::setenv(envVar, chosenGpuId.c_str(), 1);
+    }
     std::vector<char *> cargs;
     cargs.reserve(args.size() + 1);
     for (std::string &a : args)

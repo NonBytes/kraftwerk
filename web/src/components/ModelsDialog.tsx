@@ -271,7 +271,14 @@ export function ModelsDialog() {
               <div className="row">
                 <label>GPU device</label>
                 <select value={cfg.gpuDevice} onChange={(e) => patchCfg({ gpuDevice: e.target.value })}>
-                  <option value="">Auto (default)</option>
+                  <option value="">
+                    {st.gpus.length > 1
+                      ? (() => {
+                          const best = [...st.gpus].sort((a, b) => (b.freeMiB ?? 0) - (a.freeMiB ?? 0))[0];
+                          return `Auto (best VRAM: ${best.label})`;
+                        })()
+                      : 'Auto (default)'}
+                  </option>
                   {st.gpus.map((g) => (
                     <option key={g.id} value={g.id}>{g.label}</option>
                   ))}
