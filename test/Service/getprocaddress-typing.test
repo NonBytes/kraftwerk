@@ -1,0 +1,45 @@
+# Dynamic API resolution naming & typing in Pseudo C (lib/Service/PseudoC.cpp):
+#   ret = GetProcAddress(hMod, "XErrorReport") -> FARPROC F_XErrorReport
+#   ret = GetProcAddress(hMod, "VirtualAlloc") -> LPVOID (*F_VirtualAlloc)(LPVOID, SIZE_T, DWORD, DWORD)
+#     and subsequent calls through F_VirtualAlloc get typed/named arguments without casts.
+#
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: printf '%%s\n' \
+# RUN:   '.section .rodata,"a"' \
+# RUN:   'str_unknown: .asciz "XErrorReport"' \
+# RUN:   'str_known:   .asciz "VirtualAlloc"' \
+# RUN:   '.data' \
+# RUN:   'glob_fn:     .quad 0' \
+# RUN:   '.text' \
+# RUN:   '.globl GetProcAddress, resolve_apis' \
+# RUN:   '.type GetProcAddress, @function' \
+# RUN:   '.type resolve_apis, @function' \
+# RUN:   'GetProcAddress:' \
+# RUN:   '  lea (%rcx,%rdx), %rax' \
+# RUN:   '  ret' \
+# RUN:   'resolve_apis:' \
+# RUN:   '  push %rbx' \
+# RUN:   '  sub $0x20, %rsp' \
+# RUN:   '  mov %rcx, %rbx' \
+# RUN:   '  lea str_unknown(%rip), %rdx' \
+# RUN:   '  call GetProcAddress' \
+# RUN:   '  mov %rax, glob_fn(%rip)' \
+# RUN:   '  mov %rbx, %rcx' \
+# RUN:   '  lea str_known(%rip), %rdx' \
+# RUN:   '  call GetProcAddress' \
+# RUN:   '  xor %ecx, %ecx' \
+# RUN:   '  mov $0x1000, %edx' \
+# RUN:   '  mov $0x3000, %r8d' \
+# RUN:   '  mov $0x40, %r9d' \
+# RUN:   '  call *%rax' \
+# RUN:   '  add $0x20, %rsp' \
+# RUN:   '  pop %rbx' \
+# RUN:   '  ret' \
+# RUN:   > %t/gpa.s
+# RUN: clang -target x86_64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-e,resolve_apis %t/gpa.s -o %t/gpa.elf
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t/gpa.elf %t/gpa.exe
+# RUN: kraftwerk-server %t/gpa.exe --tool=lift --tool-args='{"addr":"resolve_apis","view":"c","abi":"win64"}' | FileCheck %s
+#
+# CHECK: FARPROC F_XErrorReport = GetProcAddress({{.*}}, "XErrorReport");
+# CHECK: LPVOID (*F_VirtualAlloc)(LPVOID, SIZE_T, DWORD, DWORD) = GetProcAddress({{.*}}, "VirtualAlloc");
+# CHECK: F_VirtualAlloc(0, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);

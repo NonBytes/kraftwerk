@@ -1383,11 +1383,22 @@ class Printer {
     return v->getName().str();
   }
   // Kraftwerk: the platform types' entry of a call's function ("kernel32.dll!
-  // Sleep", "__imp_Sleep", "_Sleep@4" -> Sleep); null if none.
+  // Sleep", "__imp_Sleep", "_Sleep@4" -> Sleep), or of a dynamically resolved
+  // function pointer (GetProcAddress / dlsym -> F_VirtualAlloc); null if none.
   const llvm::json::Object *LibFunc(const llvm::CallBase *c) const {
     const kraftwerk::service::TypeLibrary *lib = types ? types->library() : nullptr;
     const llvm::Function *f = Callee(c);
-    if (!lib || !f)
+    if (!f) {
+      const llvm::Value *t = c->getCalledOperand();
+      while (auto *ci = llvm::dyn_cast<llvm::CastInst>(t)) {
+        if (!ci->isNoopCast(DL))
+          break;
+        t = ci->getOperand(0);
+      }
+      auto it = resolved_proc.find(t);
+      return it != resolved_proc.end() ? it->second : nullptr;
+    }
+    if (!lib)
       return nullptr;
     llvm::StringRef plain = f->getName();
     if (plain.contains('!'))
@@ -1545,8 +1556,18 @@ class Printer {
         callee = "/* virtual */ " + t->getName().drop_front(4).str();
       else if (t->hasName() && t->getName().starts_with("env->"))
         callee = "(*env)->" + t->getName().drop_front(5).str(); // JNI
-      else
-      {
+      else if ([&]() {
+        const llvm::Value *r = t;
+        while (auto *ci = llvm::dyn_cast<llvm::CastInst>(r)) {
+          if (!ci->isNoopCast(DL))
+            break;
+          r = ci->getOperand(0);
+        }
+        return resolved_proc.count(r) && var_types.count(r);
+      }()) {
+        // Already declared with its exact C function-pointer type (e.g. from GetProcAddress/dlsym).
+        callee = Value(t).s;
+      } else {
         // Kraftwerk: the pointer typed as the call is made (its result and
         // arguments), so it compiles (C23 reads () as no parameters).
         llvm::FunctionType *ft = c->getFunctionType();
@@ -1643,6 +1664,114 @@ class Printer {
       s += (k ? ", " : "") + (text.empty() ? Value(a).s : text);
     }
     return {s + ")", kPrimary};
+  }
+  // Kraftwerk: raw (unquoted) narrow C string at a constant data address, for
+  // dynamic API resolution (GetProcAddress / dlsym / wglGetProcAddress).
+  std::optional<std::string> RawCString(const llvm::Value *v) const {
+    if (!read_string || !v)
+      return std::nullopt;
+    while (auto *ci = llvm::dyn_cast<llvm::CastInst>(v)) {
+      if (!ci->isNoopCast(DL) && !llvm::isa<llvm::IntToPtrInst>(ci) &&
+          !llvm::isa<llvm::PtrToIntInst>(ci))
+        break;
+      v = ci->getOperand(0);
+    }
+    if (auto *ce = llvm::dyn_cast<llvm::ConstantExpr>(v);
+        ce && (ce->getOpcode() == llvm::Instruction::IntToPtr ||
+               ce->getOpcode() == llvm::Instruction::PtrToInt))
+      v = ce->getOperand(0);
+    uint64_t addr = 0;
+    if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+      if (ci->getBitWidth() != 32 && ci->getBitWidth() != 64)
+        return std::nullopt;
+      addr = ci->getZExtValue();
+    } else if (auto *gv = llvm::dyn_cast<llvm::GlobalVariable>(v)) {
+      if (!gv->getName().starts_with("g_"))
+        return std::nullopt;
+      if (auto *md = gv->getMetadata("kraftwerk.data_addr"); md && md->getNumOperands() == 1)
+        if (auto *cm = llvm::dyn_cast<llvm::ConstantAsMetadata>(md->getOperand(0)))
+          if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(cm->getValue()))
+            addr = k->getZExtValue();
+    } else {
+      return std::nullopt;
+    }
+    if (addr < 0x100)
+      return std::nullopt;
+    if (auto s = read_string(addr, 1))
+      return s;
+    return read_string(addr, 3);
+  }
+  // If `c` is a dynamic symbol lookup (`GetProcAddress(hMod, "Name")`,
+  // `dlsym(h, "Name")`, `wglGetProcAddress("Name")`, ...), returns the valid
+  // identifier symbol name ("Name").
+  std::string DynamicProcSymbol(const llvm::CallBase *c) const {
+    const llvm::Function *f = Callee(c);
+    if (!f)
+      return {};
+    llvm::StringRef plain = f->getName();
+    if (plain.contains('!'))
+      plain = plain.rsplit('!').second;
+    plain.consume_front("__imp_");
+    if ((plain.starts_with("_") || plain.starts_with("@")) && plain.contains('@'))
+      plain = plain.drop_front(1).split('@').first;
+    int argIdx = -1;
+    if (plain == "GetProcAddress" || plain == "GetProcAddressForCaller" ||
+        plain == "dlsym" || plain == "dlvsym")
+      argIdx = 1;
+    else if (plain == "wglGetProcAddress" || plain == "glXGetProcAddress" ||
+             plain == "glXGetProcAddressARB" || plain == "eglGetProcAddress")
+      argIdx = 0;
+    if (argIdx < 0 || unsigned(argIdx) >= c->arg_size())
+      return {};
+    auto raw = RawCString(c->getArgOperand(unsigned(argIdx)));
+    if (!raw || raw->empty() || raw->size() > 80)
+      return {};
+    if (!std::isalpha(static_cast<unsigned char>((*raw)[0])) && (*raw)[0] != '_')
+      return {};
+    for (char ch : *raw)
+      if (!std::isalnum(static_cast<unsigned char>(ch)) && ch != '_')
+        return {};
+    return *raw;
+  }
+  // Spell a TypeLibrary Func entry as a C function-pointer type
+  // ("LPVOID (*)(LPVOID, SIZE_T, DWORD, DWORD)"); empty if complex/invalid.
+  static std::string FnPtrSpell(const kraftwerk::service::TypeLibrary *lib,
+                                const llvm::json::Object *e) {
+    if (!lib || !e)
+      return {};
+    auto okType = [](const std::string &s) {
+      if (s.empty())
+        return false;
+      for (char ch : s)
+        if (!std::isalnum(static_cast<unsigned char>(ch)) && ch != '_' &&
+            ch != ' ' && ch != '*')
+          return false;
+      return true;
+    };
+    std::string ret = "void";
+    if (const llvm::json::Value *r = e->get("ret")) {
+      ret = lib->spell(*r);
+      if (!okType(ret))
+        return {};
+    }
+    std::string ps;
+    if (const llvm::json::Array *params = e->getArray("params")) {
+      for (const llvm::json::Value &pv : *params) {
+        const llvm::json::Object *po = pv.getAsObject();
+        const llvm::json::Value *pt = po ? po->get("type") : nullptr;
+        if (!pt)
+          return {};
+        std::string sp = lib->spell(*pt);
+        if (!okType(sp))
+          return {};
+        ps += (ps.empty() ? "" : ", ") + sp;
+      }
+    }
+    if (e->getBoolean("variadic").value_or(false))
+      ps += ps.empty() ? "..." : ", ...";
+    if (ps.empty())
+      ps = "void";
+    return ret + " (*)(" + ps + ")";
   }
   // Kraftwerk: a constant address pointing at a string in read-only data
   // prints as a C string literal ("..." or L"..."). When forcedUnit is 1 or
@@ -2458,9 +2587,11 @@ class Printer {
   std::set<const llvm::Instruction *> live;
   std::map<const llvm::AtomicCmpXchgInst *, std::pair<std::string, std::string>> cmpxchg_names;  // old, ok
   std::string NewName(const llvm::Value *v);
-  // Kraftwerk: a declaration ("uint64_t x", "char *s"), and the lines
-  // declaring `ns` (pointer types one per line: "char *a, b" would not be).
+  // Kraftwerk: a declaration ("uint64_t x", "char *s", "LPVOID (*f)(SIZE_T)"),
+  // and the lines declaring `ns` (pointer types one per line: "char *a, b" would not be).
   static std::string Decl(const std::string &t, const std::string &n) {
+    if (size_t pos = t.find("(*)"); pos != std::string::npos)
+      return t.substr(0, pos + 2) + n + t.substr(pos + 2);
     return t + (!t.empty() && t.back() == '*' ? "" : " ") + n;
   }
   static std::string DeclList(const std::string &t, const std::vector<std::string> &ns) {
@@ -2478,6 +2609,7 @@ class Printer {
   // Kraftwerk: types and names of values from the platform types (see
   // InferTypes); VarType is the declared type of a printed value.
   std::map<const llvm::Value *, std::string> var_types, name_hints;
+  std::map<const llvm::Value *, const llvm::json::Object *> resolved_proc;
   std::map<const llvm::Argument *, std::string> arg_types; // Kraftwerk: from library calls
   // Kraftwerk: parameters only ever dereferenced at one width: printed
   // as uintW_t * and indexed (p[i]); the element size.
@@ -3151,6 +3283,7 @@ void Printer::InferTypes() {
     std::string def;           // the return type of the call it is
     std::set<std::string> use; // parameter types it is passed as
     std::set<std::string> names;
+    std::set<std::string> procSyms; // GetProcAddress / dlsym resolved symbol names
     const llvm::json::Value *defType = nullptr, *useType = nullptr;
   };
   std::map<const llvm::Value *, Evidence> ev;
@@ -3189,6 +3322,10 @@ void Printer::InferTypes() {
         continue;
       }
       auto *c = llvm::dyn_cast<llvm::CallBase>(&i);
+      if (c && !c->getType()->isVoidTy()) {
+        if (std::string sym = DynamicProcSymbol(c); !sym.empty())
+          ev[c].procSyms.insert(sym);
+      }
       const llvm::json::Object *e = c ? LibFunc(c) : nullptr;
       if (!e)
         continue;
@@ -3290,6 +3427,7 @@ void Printer::InferTypes() {
     if (x.useType)
       g.useType = x.useType;
     g.names.insert(x.names.begin(), x.names.end());
+    g.procSyms.insert(x.procSyms.begin(), x.procSyms.end());
   }
   auto signedOk = [](const llvm::Value *v) {
     for (const llvm::User *u : v->users()) {
@@ -3311,9 +3449,49 @@ void Printer::InferTypes() {
     byGroup[find(m)].push_back(m);
   for (auto &[root, x] : group) {
     std::vector<const llvm::Instruction *> &ms = byGroup[root];
-    if (x.names.size() == 1)
+    if (x.procSyms.size() == 1) {
+      const std::string &sym = *x.procSyms.begin();
+      std::string hint = "F_" + sym;
+      for (const llvm::Instruction *m : ms)
+        name_hints[m] = hint;
+      if (const llvm::json::Object *se = lib->entry(kraftwerk::service::TypeLibrary::Func, sym)) {
+        std::string fnType = FnPtrSpell(lib, se);
+        unsigned ptrBits = DL.getPointerSizeInBits();
+        bool ok = !fnType.empty() && !ms.empty();
+        for (const llvm::Instruction *m : ms) {
+          ok &= Width(m->getType()) == ptrBits;
+          ok &= arithmeticFree(m, arithmeticFree, 0);
+        }
+        if (ok) {
+          if (auto h = se->getString("header"))
+            c_headers.insert(lib->includeFor(*h));
+          for (const llvm::Instruction *m : ms) {
+            pointer_vars.insert(m);
+            var_types[m] = fnType;
+            resolved_proc[m] = se;
+          }
+          for (auto &[off, l] : locals)
+            if (find(&l) == root && !l.mixed && l.loaded) {
+              local_types[&l] = fnType;
+              if (!taken.count(hint)) {
+                l.name = hint;
+                taken.insert(l.name);
+              }
+            }
+          continue;
+        }
+      }
+      // Symbol not in TypeLibrary: keep `F_<sym>` name and fall through to
+      // assign `FARPROC` / `void *` from GetProcAddress / dlsym.
+      for (auto &[off, l] : locals)
+        if (find(&l) == root && !l.mixed && l.loaded && !taken.count(hint)) {
+          l.name = hint;
+          taken.insert(l.name);
+        }
+    } else if (x.names.size() == 1) {
       for (const llvm::Instruction *m : ms)
         name_hints[m] = *x.names.begin();
+    }
     std::string t;
     const llvm::json::Value *jt = nullptr;
     if (!x.def.empty() && x.def != "\x01") {
