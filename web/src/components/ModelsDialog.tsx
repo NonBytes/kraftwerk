@@ -351,16 +351,30 @@ export function ModelsDialog() {
                 <label>Port / Ctx</label>
                 <input type="number" min={1024} max={65535} style={{ width: 90, flex: 'none' }}
                        value={cfg.llmPort} onChange={(e) => patchCfg({ llmPort: Number(e.target.value) })} />
-                <input type="number" min={2048} max={131072} step={2048} style={{ width: 100, flex: 'none' }}
+                <input type="number" min={4096} max={131072} step={4096} style={{ width: 100, flex: 'none' }}
+                       title="Total KV cache context (shared across Parallel slots)"
                        value={cfg.llmCtxSize} onChange={(e) => patchCfg({ llmCtxSize: Number(e.target.value) })} />
                 <span className="hint">Parallel</span>
                 <input type="number" min={1} max={16} style={{ width: 60, flex: 'none' }}
+                       title="Concurrent slots (1 gives the Agent the entire context window without splitting VRAM)"
                        value={cfg.llmParallel} onChange={(e) => patchCfg({ llmParallel: Number(e.target.value) })} />
                 <span className="hint">Think</span>
                 <input type="number" min={-1} max={8192} style={{ width: 65, flex: 'none' }}
                        title="--reasoning-budget (0 disables thinking tokens for fast naming)"
                        value={cfg.llmReasoningBudget} onChange={(e) => patchCfg({ llmReasoningBudget: Number(e.target.value) })} />
               </div>
+              {(() => {
+                const perSlot = Math.floor((cfg.llmCtxSize || 0) / Math.max(1, cfg.llmParallel || 1));
+                const tooSmall = perSlot < 16384;
+                const hugeKv = (cfg.llmCtxSize || 0) > 65536;
+                return (
+                  <div className="hint" style={{ marginTop: 2, color: tooSmall || hugeKv ? 'var(--warn)' : undefined }}>
+                    Effective context: <b>{perSlot.toLocaleString()} tokens / request</b>
+                    {tooSmall && ' — too small for AgentPane tool loops; set Parallel = 1 and Ctx = 32768 or 40960.'}
+                    {!tooSmall && hugeKv && ' — very large total Ctx can spill KV cache to CPU RAM and slow decode; use Parallel = 1 with Ctx = 32768–40960 instead.'}
+                  </div>
+                );
+              })()}
               <div className="row" style={{ marginTop: 8, gap: 6 }}>
                 <button className="btn primary" disabled={busy || !cfg.llmModel} onClick={() => void startSlot('llm')}>
                   {st.llm.managed ? 'Restart Model A' : 'Start Model A'}

@@ -96,18 +96,19 @@ python3 convert_hf_to_gguf.py path/to/Qwen3-8B-DFlash-b16 \
   --outtype q8_0 --outfile qwen3-8b-dflash-b16-q8_0.gguf
 
 # Serve for Kraftwerk Studio (on multi-GPU machines, set GGML_VK_VISIBLE_DEVICES=0
-# to pin Vulkan to your primary GPU so layers are not split onto a display card):
+# to pin Vulkan to your primary GPU so layers are not split onto a display card;
+# use --parallel 1 so AgentPane gets the full 32K context window):
 GGML_VK_VISIBLE_DEVICES=0 llama-server \
   -m path/to/kraftwerk-re-qwen3-8b-v1-q6_k.gguf \
   -md path/to/qwen3-8b-dflash-b16-q8_0.gguf \
   --spec-type draft-dflash -ngl 99 -ngld 99 \
-  --port 8080 --ctx-size 24576 --parallel 4 \
+  --port 8080 --ctx-size 32768 --parallel 1 --flash-attn on \
   --reasoning-budget 0 --jinja
 
 # Without a DFlash drafter (plain Q6_K target model):
 GGML_VK_VISIBLE_DEVICES=0 llama-server \
   -m path/to/kraftwerk-re-qwen3-8b-v1-q6_k.gguf \
-  -ngl 99 --port 8080 --ctx-size 24576 --parallel 4 \
+  -ngl 99 --port 8080 --ctx-size 32768 --parallel 1 --flash-attn on \
   --reasoning-budget 0 --jinja
 
 # Benchmark against your saved baseline:

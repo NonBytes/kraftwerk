@@ -661,6 +661,8 @@ std::string ModelManager::startSlot(StringRef slotName,
     args.push_back(std::to_string(cfg_.llmCtxSize));
     args.push_back("--parallel");
     args.push_back(std::to_string(cfg_.llmParallel));
+    args.push_back("--flash-attn");
+    args.push_back("on");
     args.push_back("--reasoning-budget");
     args.push_back(std::to_string(cfg_.llmReasoningBudget));
     args.push_back("--jinja");

@@ -47,8 +47,8 @@ struct ModelsConfig {
   std::string llmDraft;
   std::string llmSpecType = "draft-dflash";
   unsigned llmPort = 8080;
-  unsigned llmCtxSize = 24576;
-  unsigned llmParallel = 4;
+  unsigned llmCtxSize = 32768;
+  unsigned llmParallel = 1;
   int llmReasoningBudget = 0;
 
   // Model B (OSS Function Embeddings & Index)
