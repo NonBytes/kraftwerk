@@ -308,55 +308,6 @@ function MemoryDumpDialog() {
   );
 }
 
-function AgentSettingsDialog() {
-  const agent = useStore((s) => s.agent);
-  const [endpoint, setEndpoint] = useState(agent?.endpoint ?? 'http://127.0.0.1:8080/v1');
-  const [model, setModel] = useState(agent?.model ?? '');
-  const [temperature, setTemperature] = useState(agent?.temperature ?? 0.2);
-  const [maxSteps, setMaxSteps] = useState(agent?.maxSteps ?? 60);
-  const [maxToolChars, setMaxToolChars] = useState(agent?.maxToolChars ?? 8000);
-  const [apiKey, setApiKey] = useState('');
-  const [models, setModels] = useState<string[]>([]);
-  const [probe, setProbe] = useState('');
-  const local = /:\/\/(127\.|localhost|\[::1\])/.test(endpoint);
-
-  const save = async () => {
-    const c = await api.setAgentConfig({ endpoint, model, temperature, maxSteps, maxToolChars, ...(apiKey ? { apiKey } : {}) });
-    setState({ agent: c });
-    return c;
-  };
-  const test = async () => {
-    await save();
-    setProbe('…');
-    const r = await api.agentModels();
-    setModels(r.models ?? []);
-    setProbe(r.reachable ? `reachable, ${r.models?.length ?? 0} model(s)` : `not reachable: ${r.error ?? ''}`);
-  };
-  useEffect(() => { test().catch(() => {}); /* eslint-disable-next-line */ }, []);
-
-  return (
-    <Modal title="Agent settings" onClose={close}>
-      <div className="row"><label>Endpoint</label><input type="text" value={endpoint} onChange={(e) => setEndpoint(e.target.value)} /></div>
-      {!local && <div className="warn">This endpoint is not on this machine: code from the binary will be sent there.</div>}
-      <div className="row"><label>Model</label>
-        <input type="text" value={model} onChange={(e) => setModel(e.target.value)} list="kw-models" placeholder="server default" />
-        <datalist id="kw-models">{models.map((m) => <option key={m} value={m} />)}</datalist>
-      </div>
-      <div className="row"><label>Temperature</label><input type="number" step="0.05" min="0" max="2" value={temperature} onChange={(e) => setTemperature(Number(e.target.value))} /></div>
-      <div className="row"><label>Max steps</label><input type="number" min="1" max="200" value={maxSteps} onChange={(e) => setMaxSteps(Number(e.target.value))} /></div>
-      <div className="row"><label>Tool output cap</label><input type="number" min="500" step="500" value={maxToolChars} onChange={(e) => setMaxToolChars(Number(e.target.value))} /></div>
-      <div className="row"><label>API key</label><input type="text" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder={agent?.hasApiKey ? '(set)' : 'not needed for llama-server'} /></div>
-      <div className="hint">llama.cpp: <code>llama-server -m model.gguf --jinja -c 32768 --port 8080</code> (<code>--jinja</code> enables tool calls). Any OpenAI-compatible server works.</div>
-      <div className="hint">{probe}</div>
-      <div className="actions">
-        <button className="btn" onClick={test}>Test</button>
-        <button className="btn" onClick={close}>Cancel</button>
-        <button className="btn primary" onClick={async () => { await save(); close(); }}>Save</button>
-      </div>
-    </Modal>
-  );
-}
-
 /** "Name functions…" for a JavaScript file (runJsNaming). */
 function NameAllJsDialog() {
   const [onlyObfuscated, setOnlyObfuscated] = useState(true);
@@ -509,8 +460,8 @@ export function Dialogs() {
     case 'renameVar': return <VarDialog func={d.addr ?? 0n} word={d.word ?? ''} />;
     case 'loader': return <LoaderDialog />;
     case 'memoryDump': return <MemoryDumpDialog />;
-    case 'agentSettings': return <AgentSettingsDialog />;
-    case 'models': return <ModelsDialog />;
+    case 'agentSettings': return <ModelsDialog initialTab="agent" />;
+    case 'models': return <ModelsDialog initialTab={d.tab} />;
     case 'settings': return <SettingsDialog />;
     case 'nameAll': return getState().session?.kind === 'js' ? <NameAllJsDialog /> : <NameAllDialog />;
     case 'nameAllDex': return <NameAllDexDialog />;

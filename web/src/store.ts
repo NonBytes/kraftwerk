@@ -184,7 +184,7 @@ export interface State {
   naming: NamingStatus | null;
   modelsStatus: ModelsStatus | null;
   ossReport: OssIdentifyResult | null;
-  dialog: null | { kind: 'open' | 'goto' | 'rename' | 'comment' | 'loader' | 'memoryDump' | 'agentSettings' | 'models' | 'settings' | 'nameAll' | 'nameAllDex' | 'renameVar' | 'setType' | 'userTypes' | 'debugInfo' | 'discover'; addr?: bigint; word?: string };
+  dialog: null | { kind: 'open' | 'goto' | 'rename' | 'comment' | 'loader' | 'memoryDump' | 'agentSettings' | 'models' | 'settings' | 'nameAll' | 'nameAllDex' | 'renameVar' | 'setType' | 'userTypes' | 'debugInfo' | 'discover'; addr?: bigint; word?: string; tab?: 'llm' | 'embed' | 'agent' | 'presets' };
   /** Bumped when the user types change (the Types pane searches again). */
   typesVersion: number;
 }

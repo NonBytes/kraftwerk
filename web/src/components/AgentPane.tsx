@@ -285,7 +285,11 @@ export function AgentPane() {
     <div className="pane">
       <div className="pane-header">
         <span style={{ color: reach?.reachable ? 'var(--ok)' : 'var(--danger)' }} title={reach?.reachable ? 'endpoint reachable' : 'endpoint not reachable'}>●</span>
-        <span style={{ color: 'var(--fg-dim)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>
+        <span
+          style={{ color: 'var(--fg-dim)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1, cursor: 'pointer' }}
+          title="Click to configure local models or agent endpoint"
+          onClick={() => setState({ dialog: { kind: 'models', tab: 'agent' } })}
+        >
           {agent?.model || reach?.models?.[0] || 'default model'} @ {agent?.endpoint}
           {reach && !reach.local && <span style={{ color: 'var(--warn)' }}> (not local)</span>}
         </span>
@@ -296,7 +300,6 @@ export function AgentPane() {
         {isDex && <button className="btn small" disabled={!session || naming?.running}
                 title="Let the model find names for obfuscated classes and methods: methods callees first from their deobfuscated pseudo-Java, then classes from their methods, fields and strings"
                 onClick={() => setState({ dialog: { kind: 'nameAllDex' } })}>Name classes &amp; methods…</button>}
-        <button className="btn small" onClick={() => setState({ dialog: { kind: 'agentSettings' } })}>Settings</button>
         <button className="btn small" disabled={busy} onClick={() => { setState({ chat: [], agentItems: [] }); saveConversation(); }}>Clear</button>
       </div>
       {naming && (naming.running || (naming.log?.length ?? 0) > 0 || !!naming.error) && <NamingPanel dex={isDex} />}

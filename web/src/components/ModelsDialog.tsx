@@ -8,7 +8,7 @@ import { Modal } from './Dialogs';
 import { PathPickerModal } from './PathPicker';
 import { refreshModelsStatus, setState, useStore } from '../store';
 
-type Tab = 'llm' | 'embed' | 'presets';
+type Tab = 'llm' | 'embed' | 'agent' | 'presets';
 
 function fmtBytes(n?: number): string {
   if (!n || n <= 0) return '0 B';
@@ -20,14 +20,25 @@ function fmtBytes(n?: number): string {
 
 const close = () => setState({ dialog: null });
 
-export function ModelsDialog() {
+export function ModelsDialog({ initialTab = 'llm' }: { initialTab?: Tab }) {
   const cached = useStore((s) => s.modelsStatus);
+  const agent = useStore((s) => s.agent);
   const [st, setSt] = useState<ModelsStatus | null>(cached);
   const [cfg, setCfg] = useState<ModelsConfig | null>(cached?.config ?? null);
-  const [tab, setTab] = useState<Tab>('llm');
+  const [tab, setTab] = useState<Tab>(initialTab);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const [showLog, setShowLog] = useState(false);
+  // Agent & endpoint settings (unified here so all AI config lives in one dialog)
+  const [agEndpoint, setAgEndpoint] = useState(agent?.endpoint ?? 'http://127.0.0.1:8080/v1');
+  const [agModel, setAgModel] = useState(agent?.model ?? '');
+  const [agTemp, setAgTemp] = useState(agent?.temperature ?? 0.2);
+  const [agMaxSteps, setAgMaxSteps] = useState(agent?.maxSteps ?? 60);
+  const [agMaxToolChars, setAgMaxToolChars] = useState(agent?.maxToolChars ?? 8000);
+  const [agApiKey, setAgApiKey] = useState('');
+  const [agModels, setAgModels] = useState<string[]>([]);
+  const [agProbe, setAgProbe] = useState('');
+  const agLocal = /:\/\/(127\.|localhost|\[::1\])/.test(agEndpoint);
   const [picker, setPicker] = useState<null | {
     title: string;
     mode: 'file' | 'dir';
@@ -36,6 +47,40 @@ export function ModelsDialog() {
     field: keyof ModelsConfig;
     autoSave?: 'probe' | 'save';
   }>(null);
+
+  useEffect(() => {
+    if (!agent) return;
+    setAgEndpoint(agent.endpoint);
+    setAgModel(agent.model);
+    setAgTemp(agent.temperature);
+    setAgMaxSteps(agent.maxSteps);
+    setAgMaxToolChars(agent.maxToolChars);
+  }, [agent]);
+
+  const saveAgentSettings = async () => {
+    const c = await api.setAgentConfig({
+      endpoint: agEndpoint,
+      model: agModel,
+      temperature: agTemp,
+      maxSteps: agMaxSteps,
+      maxToolChars: agMaxToolChars,
+      ...(agApiKey ? { apiKey: agApiKey } : {}),
+    });
+    setState({ agent: c });
+    return c;
+  };
+
+  const testAgentEndpoint = async () => {
+    setAgProbe('Testing…');
+    try {
+      await saveAgentSettings();
+      const r = await api.agentModels();
+      setAgModels(r.models ?? []);
+      setAgProbe(r.reachable ? `reachable, ${r.models?.length ?? 0} model(s)` : `not reachable: ${r.error ?? ''}`);
+    } catch (e: any) {
+      setAgProbe(String(e.message ?? e));
+    }
+  };
 
   const load = async (refreshGpus = false, syncCfg = false) => {
     try {
@@ -187,8 +232,11 @@ export function ModelsDialog() {
           <span style={{ color: st?.embed.reachable ? 'var(--ok)' : st?.embed.loading ? 'var(--warn)' : 'var(--fg-dim)' }}>●</span>{' '}
           Model B · OSS &amp; CVE
         </button>
+        <button className={'btn small' + (tab === 'agent' ? ' primary' : '')} onClick={() => setTab('agent')}>
+          Agent &amp; Endpoint
+        </button>
         <button className={'btn small' + (tab === 'presets' ? ' primary' : '')} onClick={() => setTab('presets')}>
-          Download presets{dl?.running ? ` (${dlPct}%)` : ''}
+          Downloads{dl?.running ? ` (${dlPct}%)` : ''}
         </button>
       </div>
 
@@ -213,7 +261,7 @@ export function ModelsDialog() {
       ) : (
         <>
           {/* Shared runtime settings */}
-          {tab !== 'presets' && (
+          {(tab === 'llm' || tab === 'embed') && (
             <div className="settings-section" style={{ marginBottom: 10 }}>
               <div className="settings-title">Runtime</div>
               <div className="row">
@@ -385,10 +433,6 @@ export function ModelsDialog() {
                 <button className="btn small" onClick={() => setShowLog((v) => !v)}>
                   {showLog ? 'Hide log' : 'Show log'}
                 </button>
-                <span style={{ flex: 1 }} />
-                <button className="btn small" onClick={() => setState({ dialog: { kind: 'agentSettings' } })}>
-                  Remote / Custom URL…
-                </button>
               </div>
               {st.llm.lastError && <div className="error-box" style={{ marginTop: 6 }}>{st.llm.lastError}</div>}
               {showLog && st.llm.logTail && (
@@ -494,7 +538,60 @@ export function ModelsDialog() {
             </div>
           )}
 
-          {/* Tab 3: Presets & Download */}
+          {/* Tab 3: Agent & Endpoint */}
+          {tab === 'agent' && (
+            <div className="settings-section">
+              <div className="settings-title">Agent &amp; OpenAI-Compatible Endpoint</div>
+              <div className="row">
+                <label>Endpoint</label>
+                <input type="text" value={agEndpoint} onChange={(e) => setAgEndpoint(e.target.value)} />
+              </div>
+              {!agLocal && (
+                <div className="warn" style={{ marginTop: 4 }}>
+                  This endpoint is not on this machine: code from the binary will be sent there.
+                </div>
+              )}
+              <div className="row">
+                <label>Model</label>
+                <input type="text" value={agModel} onChange={(e) => setAgModel(e.target.value)} list="kw-agent-models" placeholder="server default" />
+                <datalist id="kw-agent-models">{agModels.map((m) => <option key={m} value={m} />)}</datalist>
+              </div>
+              <div className="row">
+                <label>Temperature</label>
+                <input type="number" step="0.05" min="0" max="2" value={agTemp} onChange={(e) => setAgTemp(Number(e.target.value))} />
+              </div>
+              <div className="row">
+                <label>Max steps</label>
+                <input type="number" min="1" max="200" value={agMaxSteps} onChange={(e) => setAgMaxSteps(Number(e.target.value))} />
+              </div>
+              <div className="row">
+                <label>Tool output cap</label>
+                <input type="number" min="500" step="500" value={agMaxToolChars} onChange={(e) => setAgMaxToolChars(Number(e.target.value))} />
+              </div>
+              <div className="row">
+                <label>API key</label>
+                <input type="text" value={agApiKey} onChange={(e) => setAgApiKey(e.target.value)} placeholder={agent?.hasApiKey ? '(set)' : 'not needed for local llama-server'} />
+              </div>
+              <div className="hint" style={{ marginTop: 6 }}>
+                Starting local Model A updates the endpoint automatically; change it here to point at any remote or custom OpenAI-compatible server.
+              </div>
+              {agProbe && <div className="hint" style={{ marginTop: 4 }}>{agProbe}</div>}
+              <div className="row" style={{ marginTop: 8, gap: 6 }}>
+                <button className="btn" onClick={() => void testAgentEndpoint()}>Test endpoint</button>
+                <button
+                  className="btn primary"
+                  onClick={async () => {
+                    await saveAgentSettings();
+                    setAgProbe('Saved.');
+                  }}
+                >
+                  Save agent settings
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Tab 4: Presets & Download */}
           {tab === 'presets' && (
             <div className="settings-section">
               <div className="settings-title">Kraftwerk RE Models (Hugging Face)</div>
