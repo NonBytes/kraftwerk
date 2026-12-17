@@ -296,7 +296,6 @@ export function AgentPane() {
         {isDex && <button className="btn small" disabled={!session || naming?.running}
                 title="Let the model find names for obfuscated classes and methods: methods callees first from their deobfuscated pseudo-Java, then classes from their methods, fields and strings"
                 onClick={() => setState({ dialog: { kind: 'nameAllDex' } })}>Name classes &amp; methods…</button>}
-        <button className="btn small" onClick={() => setState({ dialog: { kind: 'models' } })} title="Start/stop or download local Model A and Model B servers">Models</button>
         <button className="btn small" onClick={() => setState({ dialog: { kind: 'agentSettings' } })}>Settings</button>
         <button className="btn small" disabled={busy} onClick={() => { setState({ chat: [], agentItems: [] }); saveConversation(); }}>Clear</button>
       </div>
@@ -313,7 +312,7 @@ export function AgentPane() {
                 <button className="btn small primary" style={{ marginLeft: 4 }} onClick={() => setState({ dialog: { kind: 'models' } })}>
                   Open Models Manager…
                 </button><br />
-                Or start manually: <code>llama-server -m model.gguf --jinja -c 24576 --reasoning-budget 0 --port 8080</code>
+                Or start manually: <code>llama-server -m model.gguf --jinja -c 32768 --parallel 1 --reasoning-budget 0 --port 8080</code>
               </p>
             )}
             {session && suggestions.map((s, i) => (

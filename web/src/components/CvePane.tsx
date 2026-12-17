@@ -163,8 +163,7 @@ export function CvePane() {
           {' · '}Model B:{' '}
           <span style={{ color: embedLive ? 'var(--ok)' : 'var(--fg-dim)' }}>
             {embedLive ? 'live' : 'off'}
-          </span>{' '}
-          <button className="btn small ghost" onClick={() => setState({ dialog: { kind: 'models' } })}>Models…</button>
+          </span>
         </span>
       </div>
 
