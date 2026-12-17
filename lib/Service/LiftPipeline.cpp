@@ -5060,6 +5060,10 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
           name = p->name;
         else
           name = sanitize(*sym);
+      } else if (image.isSecurityCheckCookie(a)) {
+        name = "__security_check_cookie";
+      } else if (image.isChkstkHelper(a)) {
+        name = "__chkstk";
       } else {
         name = "sub_" + llvm::utohexstr(a, true);
       }
@@ -5304,6 +5308,8 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
       }
     }
     bool returns = !s || s->returnsRax;
+    if (preservesReturnReg(name))
+      returns = false;
     bool pair = s && s->returnsRax && s->returnsPair && ci.intRets.size() > 1;
     unsigned fpRet = s && !s->returnsRax ? s->returnsFP : 0;
     if (!s && !usesIntRet && usesFpRet && kFpRet != ~0u) {

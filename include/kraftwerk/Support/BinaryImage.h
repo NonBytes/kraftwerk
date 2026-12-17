@@ -133,6 +133,13 @@ public:
   bool isGuardDispatchSlot(uint64_t slot) const;
   /// Windows Control Flow Guard check pointer slot (`__guard_check_icall_fptr`).
   bool isGuardCheckSlot(uint64_t slot) const;
+  /// Stripped or named MSVC `/GS` `__security_check_cookie` helper (preserves
+  /// `rax`/`xmm0` across the epilogue canary check).
+  bool isSecurityCheckCookie(uint64_t addr) const;
+  /// Stripped or named MSVC stack probe (`__chkstk` / `_alloca_probe`) helper.
+  bool isChkstkHelper(uint64_t addr) const;
+  /// Any compiler runtime helper that preserves return registers (`rax`/`xmm0`).
+  bool isReturnPreservingHelper(uint64_t addr) const;
 
   const std::vector<Segment> &segments() const { return segs; }
 
@@ -321,6 +328,7 @@ private:
   std::vector<uint8_t> peHeaders;
   uint32_t peExceptionRVA = 0;
   uint32_t peExceptionSize = 0;
+  uint64_t peSecurityCookie = 0;               // load config: SecurityCookie (VA)
   uint64_t peGuardCheck = 0, peGuardDispatch = 0; // load config: GuardCFCheckFunction/Dispatch (VA)
   uint64_t peGuardTable = 0, peGuardCount = 0; // load config: GuardCFFunctionTable (VA), count
   unsigned peGuardStride = 4;                  // RVA + the metadata bytes GuardFlags names

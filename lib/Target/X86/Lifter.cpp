@@ -596,7 +596,7 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunction(ModuleOp module,
         sym = *s;
       else if (auto imp = image.importAt(a))
         sym = *imp;
-      if (isReturnPreservingHelper(sym))
+      if (isReturnPreservingHelper(sym) || image.isReturnPreservingHelper(a))
         call->setAttr("kraftwerk.preserves_ret",
                       UnitAttr::get(call.getContext()));
     });

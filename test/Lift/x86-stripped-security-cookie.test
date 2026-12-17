@@ -1,0 +1,64 @@
+# Stripped MSVC `/GS` `__security_check_cookie` detection & return-value preservation:
+#   `LoadLibraryExW` -> `mov rbx, rax` -> `LocalFree` -> `mov rax, rbx` ->
+#   `call sub_...` (stripped `__security_check_cookie`) -> `ret`
+# Must preserve `rax` across the stripped cookie check so Pseudo C returns the
+# `HMODULE` from `LoadLibraryExW` instead of the cookie check's return value.
+#
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: printf '%%s\n' \
+# RUN:   '.data' \
+# RUN:   'cookie_val: .quad 0x2b992ddfa232' \
+# RUN:   '.text' \
+# RUN:   '.globl LoadLibraryExW, LocalFree, load_and_free' \
+# RUN:   '.type LoadLibraryExW, @function' \
+# RUN:   '.type LocalFree, @function' \
+# RUN:   '.type load_and_free, @function' \
+# RUN:   'LoadLibraryExW:' \
+# RUN:   '  lea (%rcx,%rdx), %rax' \
+# RUN:   '  add %r8, %rax' \
+# RUN:   '  ret' \
+# RUN:   'LocalFree:' \
+# RUN:   '  xor %eax, %eax' \
+# RUN:   '  ret' \
+# RUN:   '.Lstripped_cookie_check:' \
+# RUN:   '  cmp cookie_val(%rip), %rcx' \
+# RUN:   '  jne .Lgs_fail' \
+# RUN:   '  rol $16, %rcx' \
+# RUN:   '  test $0xffff, %cx' \
+# RUN:   '  jne .Lgs_fail' \
+# RUN:   '  ret' \
+# RUN:   '.Lgs_fail:' \
+# RUN:   '  ud2' \
+# RUN:   'load_and_free:' \
+# RUN:   '  push %rbx' \
+# RUN:   '  push %rsi' \
+# RUN:   '  sub $0x38, %rsp' \
+# RUN:   '  mov cookie_val(%rip), %rax' \
+# RUN:   '  xor %rsp, %rax' \
+# RUN:   '  mov %rax, 0x28(%rsp)' \
+# RUN:   '  mov %rdx, %rsi' \
+# RUN:   '  xor %edx, %edx' \
+# RUN:   '  mov $0x800, %r8d' \
+# RUN:   '  call LoadLibraryExW' \
+# RUN:   '  mov %rax, %rbx' \
+# RUN:   '  mov %rsi, %rcx' \
+# RUN:   '  call LocalFree' \
+# RUN:   '  mov %rbx, %rax' \
+# RUN:   '  jmp .Lepilogue' \
+# RUN:   '.Lepilogue:' \
+# RUN:   '  mov 0x28(%rsp), %rcx' \
+# RUN:   '  xor %rsp, %rcx' \
+# RUN:   '  call .Lstripped_cookie_check' \
+# RUN:   '  add $0x38, %rsp' \
+# RUN:   '  pop %rsi' \
+# RUN:   '  pop %rbx' \
+# RUN:   '  ret' \
+# RUN:   > %t/gs.s
+# RUN: clang -target x86_64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-e,load_and_free %t/gs.s -o %t/gs.elf
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t/gs.elf %t/gs.exe
+# RUN: kraftwerk-server %t/gs.exe --tool=lift --tool-args='{"addr":"load_and_free","view":"c","abi":"win64"}' | FileCheck %s
+#
+# CHECK: [[RET:[A-Za-z0-9_]+]] = LoadLibraryExW(
+# CHECK: LocalFree(
+# CHECK: return [[RET]];
+# CHECK-NOT: __security_check_cookie

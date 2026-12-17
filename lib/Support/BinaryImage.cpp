@@ -214,11 +214,13 @@ void BinaryImage::addPEFunctions(BinaryImage &img, const COFFObjectFile &coff) {
       img.byAddr.push_back({base + rva, name.str()});
     img.funcs.push_back(base + rva);
   }
-  // The Control Flow Guard pointers and function table (read from memory later).
+  // The Control Flow Guard pointers, security cookie, and function table.
   auto guard = [&](auto *lc) {
     if (!lc)
       return;
     using LC = std::remove_pointer_t<decltype(lc)>;
+    if (lc->Size >= offsetof(LC, SecurityCookie) + sizeof(lc->SecurityCookie))
+      img.peSecurityCookie = lc->SecurityCookie;
     if (lc->Size >= offsetof(LC, GuardCFCheckFunction) + sizeof(lc->GuardCFCheckFunction))
       img.peGuardCheck = lc->GuardCFCheckFunction;
     if (lc->Size >= offsetof(LC, GuardCFCheckDispatch) + sizeof(lc->GuardCFCheckDispatch))
@@ -2492,6 +2494,84 @@ bool BinaryImage::isGuardDispatchSlot(uint64_t slot) const {
 
 bool BinaryImage::isGuardCheckSlot(uint64_t slot) const {
   return peGuardCheck && slot == peGuardCheck;
+}
+
+bool BinaryImage::isSecurityCheckCookie(uint64_t addr) const {
+  if (auto s = symbolAt(addr)) {
+    llvm::StringRef sym(*s);
+    if (sym == "__security_check_cookie" || sym == "_security_check_cookie" ||
+        sym.ends_with(".__security_check_cookie"))
+      return true;
+  }
+  if (!isExecutable(addr))
+    return false;
+  llvm::ArrayRef<uint8_t> b = bytesAt(addr);
+  // Follow a single jmp rel32 thunk (incremental / LTCG linker stub).
+  if (b.size() >= 5 && b[0] == 0xE9) {
+    int32_t rel = static_cast<int32_t>(llvm::support::endian::read32le(b.data() + 1));
+    addr = addr + 5 + int64_t(rel);
+    if (!isExecutable(addr))
+      return false;
+    b = bytesAt(addr);
+  }
+  if (archKind == Arch::X86_64) {
+    // MSVC x64 __security_check_cookie:
+    //   48 3b 0d <disp32>  cmp rcx, [rip + disp32]  (or 48 39 0d)
+    //   75 <rel8> / 0f 85 <rel32>  jne __report_gsfailure
+    //   48 c1 c1 10        rol rcx, 16
+    if (b.size() >= 9 && b[0] == 0x48 && (b[1] == 0x3B || b[1] == 0x39) && b[2] == 0x0D) {
+      int32_t disp = static_cast<int32_t>(llvm::support::endian::read32le(b.data() + 3));
+      uint64_t cookieVa = addr + 7 + int64_t(disp);
+      bool hasJne = (b[7] == 0x75) || (b.size() >= 13 && b[7] == 0x0F && b[8] == 0x85);
+      if (!hasJne)
+        return false;
+      if (peSecurityCookie && cookieVa == peSecurityCookie)
+        return true;
+      size_t afterJne = (b[7] == 0x75) ? 9 : 13;
+      if (b.size() >= afterJne + 4 && b[afterJne] == 0x48 &&
+          b[afterJne + 1] == 0xC1 && b[afterJne + 2] == 0xC1 &&
+          b[afterJne + 3] == 0x10)
+        return true;
+    }
+  } else if (archKind == Arch::X86_32) {
+    // MSVC x86 __security_check_cookie:
+    //   3b 0d <imm32>      cmp ecx, [imm32]  (or 39 0d)
+    //   75 <rel8> / 0f 85  jne __report_gsfailure
+    if (peSecurityCookie && b.size() >= 8 && (b[0] == 0x3B || b[0] == 0x39) &&
+        b[1] == 0x0D) {
+      uint32_t cookieVa = llvm::support::endian::read32le(b.data() + 2);
+      bool hasJne = (b[6] == 0x75) || (b.size() >= 12 && b[6] == 0x0F && b[7] == 0x85);
+      if (hasJne && cookieVa == peSecurityCookie)
+        return true;
+    }
+  }
+  return false;
+}
+
+bool BinaryImage::isChkstkHelper(uint64_t addr) const {
+  if (auto s = symbolAt(addr)) {
+    llvm::StringRef sym(*s);
+    if (sym == "__chkstk" || sym == "_chkstk" || sym == "___chkstk_ms" ||
+        sym == "__alloca_probe" || sym == "__alloca_probe_16" ||
+        sym.ends_with(".__chkstk"))
+      return true;
+  }
+  if (archKind != Arch::X86_64 || !isExecutable(addr))
+    return false;
+  llvm::ArrayRef<uint8_t> b = bytesAt(addr);
+  // MSVC x64 __chkstk prologue:
+  //   48 83 ec 10           sub rsp, 0x10
+  //   4c 89 14 24           mov [rsp], r10
+  //   4c 89 5c 24 08        mov [rsp+8], r11
+  static constexpr uint8_t kChkstk[13] = {
+      0x48, 0x83, 0xEC, 0x10, 0x4C, 0x89, 0x14, 0x24,
+      0x4C, 0x89, 0x5C, 0x24, 0x08};
+  return b.size() >= sizeof(kChkstk) &&
+         std::memcmp(b.data(), kChkstk, sizeof(kChkstk)) == 0;
+}
+
+bool BinaryImage::isReturnPreservingHelper(uint64_t addr) const {
+  return isSecurityCheckCookie(addr) || isChkstkHelper(addr);
 }
 
 llvm::Error BinaryImage::attachMemoryDump(std::shared_ptr<const MiniDump> dump) {
